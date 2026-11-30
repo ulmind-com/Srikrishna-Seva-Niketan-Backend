@@ -61,6 +61,7 @@ class HomeHero(BaseModel):
     trust_badge_avatars: List[ImageAsset] = Field(default_factory=list)
     slider_images: List[ImageAsset] = Field(default_factory=list)
     slider_images_mobile: List[ImageAsset] = Field(default_factory=list)
+    slides: List[HeroSlide] = Field(default_factory=list)
     stats: List[HomeHeroStat] = Field(default_factory=list)
 
 class ValueItem(BaseModel):
