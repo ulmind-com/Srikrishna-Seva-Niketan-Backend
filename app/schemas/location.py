@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 
 from app.schemas.common import IdTimestampSchema
+from app.schemas.user import UserResponse
 
 
 class LocationCreate(BaseModel):
@@ -33,6 +34,14 @@ class LocationUpdate(BaseModel):
     order: Optional[int] = None
 
 
+class BranchManagerSummary(BaseModel):
+    id: str
+    name: str
+    email: EmailStr
+    phone: Optional[str] = None
+    is_active: bool = True
+
+
 class LocationResponse(IdTimestampSchema):
     name: str
     code: str
@@ -43,3 +52,19 @@ class LocationResponse(IdTimestampSchema):
     email: Optional[str] = None
     is_active: bool
     order: int
+    managers: List[BranchManagerSummary] = Field(default_factory=list)
+
+
+class BranchManagerAssignRequest(BaseModel):
+    location_id: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=2, max_length=120)
+    email: EmailStr
+    password: str = Field(..., min_length=6, max_length=128)
+    phone: Optional[str] = Field(None, max_length=20)
+    login_url: Optional[str] = Field(None, max_length=300)
+
+
+class BranchManagerAssignResponse(BaseModel):
+    user: UserResponse
+    location: LocationResponse
+    email_sent: bool

@@ -7,6 +7,7 @@ message instead of raising, so local development works without credentials.
 
 from __future__ import annotations
 
+import html
 from email.message import EmailMessage
 from typing import Any, Dict, Optional
 
@@ -673,6 +674,82 @@ class EmailService:
 </div>
 """
         return await self.send(settings.ADMIN_NOTIFICATION_EMAIL, subject, styled_body)
+
+    async def send_branch_manager_credentials(
+        self,
+        to: str,
+        *,
+        manager_name: str,
+        login_email: str,
+        password: str,
+        branch_name: str,
+        branch_code: Optional[str] = None,
+        login_url: str = "https://srikrishna-seva-niketan-admin.vercel.app/login",
+    ) -> bool:
+        """Send branch manager onboarding email with login credentials and branch details."""
+        safe_name = html.escape(manager_name, quote=True)
+        safe_email = html.escape(login_email, quote=True)
+        safe_password = html.escape(password, quote=True)
+        safe_branch = html.escape(branch_name, quote=True)
+        safe_code = html.escape(branch_code, quote=True) if branch_code else ""
+        safe_url = html.escape(login_url, quote=True)
+
+        branch_label = f"{safe_branch} ({safe_code})" if safe_code else safe_branch
+        subject = f"Branch Manager Access: {branch_name} — {settings.SMTP_FROM_NAME}"
+        body_html = f"""
+<div style="margin-bottom:20px;">
+  <span style="display:inline-block;background:rgba(20,184,166,0.16);border:1px solid rgba(45,212,191,0.35);color:#5eead4;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1.5px;padding:5px 12px;border-radius:9999px;">
+    BRANCH MANAGER ACCESS
+  </span>
+</div>
+<h2 style="margin:0 0 12px;font-size:21px;font-weight:800;color:#f8fafc;">Welcome, {safe_name}</h2>
+<p style="margin:0 0 20px;font-size:14px;color:#cbd5e1;line-height:1.6;">
+  You have been assigned as the <strong style="color:#f8fafc;">Branch Manager</strong> for
+  <strong style="color:#5eead4;">{branch_label}</strong>. Use the credentials below to sign in to the Admin Panel and manage your branch.
+</p>
+<div style="background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:18px 20px;margin-bottom:22px;">
+  <p style="margin:0 0 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1.2px;color:#5eead4;">
+    Login Credentials
+  </p>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size:13.5px;color:#e2e8f0;">
+    <tr>
+      <td style="padding:6px 0;color:#94a3b8;width:130px;">Branch</td>
+      <td style="padding:6px 0;font-weight:600;color:#f8fafc;">{branch_label}</td>
+    </tr>
+    <tr>
+      <td style="padding:6px 0;color:#94a3b8;">Role</td>
+      <td style="padding:6px 0;font-weight:600;color:#f8fafc;">Branch Manager</td>
+    </tr>
+    <tr>
+      <td style="padding:6px 0;color:#94a3b8;">Email ID</td>
+      <td style="padding:6px 0;font-weight:600;font-family:monospace;color:#f8fafc;">{safe_email}</td>
+    </tr>
+    <tr>
+      <td style="padding:6px 0;color:#94a3b8;">Password</td>
+      <td style="padding:6px 0;font-weight:700;font-family:monospace;color:#5eead4;">{safe_password}</td>
+    </tr>
+  </table>
+</div>
+<div style="text-align:center;margin-bottom:18px;">
+  <a href="{safe_url}"
+     style="display:inline-block;padding:12px 26px;background:linear-gradient(135deg,#0d9488,#0f766e);color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;border-radius:10px;">
+    Open Admin Panel Login
+  </a>
+</div>
+<p style="margin:0;font-size:12px;color:#94a3b8;line-height:1.5;text-align:center;">
+  Login URL: <a href="{safe_url}" style="color:#5eead4;word-break:break-all;">{safe_url}</a>
+</p>
+"""
+        text_fallback = (
+            f"Hello {manager_name},\n\n"
+            f"You have been assigned as Branch Manager for {branch_name}"
+            f"{f' ({branch_code})' if branch_code else ''}.\n\n"
+            f"Login URL: {login_url}\n"
+            f"Email ID: {login_email}\n"
+            f"Password: {password}\n\n"
+            f"— {settings.SMTP_FROM_NAME}"
+        )
+        return await self.send(to, subject, body_html, text_fallback=text_fallback)
 
 
 # Module-level singleton.
