@@ -12,7 +12,7 @@ from app.schemas.common import IdTimestampSchema
 
 
 class UserCreate(BaseModel):
-    """Payload for creating an admin/staff user."""
+    """Payload for creating a general admin/staff user (branch managers use /locations/assign-manager)."""
 
     name: str = Field(..., min_length=2, max_length=120)
     email: EmailStr
@@ -20,7 +20,6 @@ class UserCreate(BaseModel):
     phone: Optional[str] = Field(None, max_length=20)
     role: str = "admin"
     extra_permissions: List[str] = Field(default_factory=list)
-    location_ids: List[str] = Field(default_factory=list)
     is_active: bool = True
     is_superuser: bool = False
 
@@ -47,7 +46,6 @@ class UserUpdate(BaseModel):
     phone: Optional[str] = Field(None, max_length=20)
     role: Optional[str] = None
     extra_permissions: Optional[List[str]] = None
-    location_ids: Optional[List[str]] = None
     is_active: Optional[bool] = None
     is_superuser: Optional[bool] = None
 

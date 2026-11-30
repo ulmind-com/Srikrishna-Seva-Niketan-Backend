@@ -5,7 +5,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 
 from app.api.helpers import item_response, paginated_response
-from app.core.exceptions import ConflictException, ForbiddenException, NotFoundException
+from app.core.exceptions import (
+    BadRequestException,
+    ConflictException,
+    ForbiddenException,
+    NotFoundException,
+)
 from app.core.pagination import PaginationParams, pagination_params
 from app.core.permissions import all_permission_codes
 from app.core.responses import success_response
@@ -25,6 +30,7 @@ from app.schemas.user import (
     UserUpdate,
 )
 from app.services.activity_service import activity_service
+from app.services.user_service import create_user_account
 from app.utils.slugify import unique_slug
 
 router = APIRouter(prefix="/users", tags=["Users & Roles"])
@@ -59,30 +65,24 @@ async def create_user(
     payload: UserCreate,
     actor: ActorContext = Depends(require_permission("users", "create")),
 ) -> dict:
-    """Create a new admin/staff user."""
-    email = payload.email.lower().strip()
-    if await _users.exists({"email": email}):
-        raise ConflictException("A user with this email already exists")
-
-    user = User(
+    """Create a new general admin/system user (branch managers use /locations/assign-manager)."""
+    if payload.role == "manager":
+        raise BadRequestException(
+            "Branch managers must be assigned via Branches (/locations/assign-manager)"
+        )
+    user = await create_user_account(
         name=payload.name,
-        email=email,
-        hashed_password=hash_password(payload.password),
+        email=payload.email,
+        password=payload.password,
         phone=payload.phone,
         role=payload.role,
         extra_permissions=payload.extra_permissions,
-        location_ids=payload.location_ids,
+        location_ids=[],
         is_active=payload.is_active,
         is_superuser=payload.is_superuser,
+        actor=actor,
     )
-    await _users.create(user)
-    await activity_service.log(
-        ActivityAction.CREATE, "users",
-        user_id=actor.user_id, user_email=actor.email,
-        entity_id=str(user.id), description=f"Created user {email}",
-        ip_address=actor.ip_address, user_agent=actor.user_agent,
-    )
-    return item_response(UserResponse, user, "User created", )
+    return item_response(UserResponse, user, "User created")
 
 
 @router.get("/{user_id}", summary="Get user")

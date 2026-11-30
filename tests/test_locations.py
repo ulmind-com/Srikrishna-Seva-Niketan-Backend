@@ -154,6 +154,19 @@ async def test_assign_branch_manager_creates_user_sends_email_and_allows_login(
     )
     assert dup_res.status_code == 409
 
+    # 4b. Creating a branch manager via generic /users endpoint must be rejected
+    legacy_res = await client.post(
+        "/api/v1/users",
+        json={
+            "name": "Legacy Attempt",
+            "email": "legacy.manager@example.com",
+            "password": "StrongPassword1!",
+            "role": "manager",
+        },
+        headers=auth_headers,
+    )
+    assert legacy_res.status_code == 400
+
     # 5. Verify new Branch Manager can log in immediately and see scoped branch
     login_res = await client.post(
         "/api/v1/auth/login",

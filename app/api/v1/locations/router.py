@@ -10,12 +10,10 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, Query
 
 from app.api.helpers import item_response, paginated_response
-from app.core.exceptions import ConflictException, NotFoundException
+from app.core.exceptions import NotFoundException
 from app.core.pagination import PaginationParams, pagination_params
 from app.core.responses import success_response
-from app.core.security import hash_password
 from app.dependencies.auth import ActorContext, require_permission
-from app.models.enums import ActivityAction
 from app.models.location import Location
 from app.models.user import User
 from app.schemas.location import (
@@ -27,9 +25,9 @@ from app.schemas.location import (
     LocationUpdate,
 )
 from app.schemas.user import UserResponse
-from app.services.activity_service import activity_service
 from app.services.crud import CrudService
 from app.services.email_service import email_service
+from app.services.user_service import create_user_account
 
 router = APIRouter(prefix="/locations", tags=["Locations"])
 
@@ -115,30 +113,17 @@ async def assign_branch_manager(
         raise NotFoundException("Location not found")
 
     email = payload.email.lower().strip()
-    if await User.find_one({"email": email}):
-        raise ConflictException("Email already registered")
-
-    user = User(
-        name=payload.name.strip(),
+    user = await create_user_account(
+        name=payload.name,
         email=email,
-        hashed_password=hash_password(payload.password),
-        phone=payload.phone.strip() if payload.phone else None,
+        password=payload.password,
+        phone=payload.phone,
         role="manager",
         location_ids=[str(loc.id)],
         is_active=True,
         is_superuser=False,
-    )
-    await user.insert()
-
-    await activity_service.log(
-        ActivityAction.CREATE,
-        "users",
-        user_id=actor.user_id,
-        user_email=actor.email,
-        entity_id=str(user.id),
+        actor=actor,
         description=f"Assigned branch manager {email} to {loc.name} ({loc.code})",
-        ip_address=actor.ip_address,
-        user_agent=actor.user_agent,
     )
 
     login_url = (payload.login_url or "").strip() or "https://srikrishna-seva-niketan-admin.vercel.app/login"
