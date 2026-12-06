@@ -14,7 +14,8 @@ from app.api.helpers import item_response, paginated_response, sync_identity_doc
 from app.core.exceptions import BadRequestException
 from app.core.pagination import PaginationParams, pagination_params
 from app.core.responses import success_response
-from app.dependencies.auth import ActorContext, require_permission, require_superuser
+from app.core.permissions import ALL
+from app.dependencies.auth import ActorContext, _resolve_permissions, require_permission, require_superuser
 from app.dependencies.scoping import ensure_can_access, resolve_create_location
 from app.models.employee import Employee
 from app.models.enums import StaffVerificationStatus
@@ -55,11 +56,22 @@ async def list_employees(
     location_id: Optional[str] = Query(None),
     verification_status: Optional[StaffVerificationStatus] = Query(None),
     is_active: Optional[bool] = Query(None),
+    all_branches: bool = Query(
+        False,
+        description="Include verified staff across all branches for assignment/replacement pickers.",
+    ),
     actor: ActorContext = Depends(require_permission("employees", "view")),
 ) -> dict:
     from app.services.assignment_sync import sync_expired_assignments
     await sync_expired_assignments()
-    filters: dict = actor.scope_filter()
+    allow_cross_branch = False
+    if all_branches and actor.is_scoped:
+        perms = await _resolve_permissions(actor.user)
+        allow_cross_branch = any(
+            p in perms
+            for p in (ALL, "assignments:create", "assignments:update", f"assignments:{ALL}")
+        )
+    filters: dict = {} if allow_cross_branch else actor.scope_filter()
     if category is not None:
         filters["category"] = category
     if status is not None:
@@ -69,7 +81,7 @@ async def list_employees(
     else:
         # Hide uncompleted / draft registrations from the staff register.
         filters["verification_status"] = {"$ne": StaffVerificationStatus.DRAFT.value}
-    if location_id is not None and actor.can_access_location(location_id):
+    if location_id is not None and (allow_cross_branch or actor.can_access_location(location_id)):
         filters["location_id"] = location_id
     if is_active is not None:
         filters["is_active"] = is_active

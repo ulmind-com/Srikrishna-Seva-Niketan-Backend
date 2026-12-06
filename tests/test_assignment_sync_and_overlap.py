@@ -183,3 +183,164 @@ async def test_prevent_duplicate_overlapping_assignment_even_against_replaced_or
         headers=auth_headers,
     )
     assert ok_backdated.status_code == 201, ok_backdated.text
+
+
+@pytest.mark.asyncio
+async def test_cross_branch_assignment_preserves_independent_branches(
+    client: AsyncClient, auth_headers: dict
+):
+    from app.core.security import create_access_token, hash_password
+    from app.models.rbac import Role
+    from app.models.user import User
+
+    loc_arambagh = Location(name="Arambagh", code="AR01", city="Arambagh", is_active=True)
+    loc_tarakeswar = Location(name="Tarakeswar", code="TK01", city="Tarakeswar", is_active=True)
+    await loc_arambagh.insert()
+    await loc_tarakeswar.insert()
+    ar_id = str(loc_arambagh.id)
+    tk_id = str(loc_tarakeswar.id)
+
+    cust_tk = Customer(
+        name="Tarakeswar Patient",
+        code="CUST-TK-1",
+        phone="9811111001",
+        location_id=tk_id,
+    )
+    cust_ar = Customer(
+        name="Arambagh Patient",
+        code="CUST-AR-1",
+        phone="9811111002",
+        location_id=ar_id,
+    )
+    await cust_tk.insert()
+    await cust_ar.insert()
+
+    emp_ar = Employee(
+        name="Abhiram Staff",
+        code="EMP-AR-DEC",
+        phone="9711111001",
+        category="nurse",
+        daily_rate=400,
+        verification_status=StaffVerificationStatus.VERIFIED,
+        status=EmployeeStatus.AVAILABLE,
+        is_active=True,
+        location_id=ar_id,
+        join_date=dt.date(2026, 12, 5),
+    )
+    emp_tk = Employee(
+        name="Nov Staff",
+        code="EMP-TK-NOV",
+        phone="9711111002",
+        category="nurse",
+        daily_rate=400,
+        verification_status=StaffVerificationStatus.VERIFIED,
+        status=EmployeeStatus.AVAILABLE,
+        is_active=True,
+        location_id=tk_id,
+        join_date=dt.date(2026, 11, 10),
+    )
+    await emp_ar.insert()
+    await emp_tk.insert()
+
+    # 1. Super-admin assigns Arambagh staff to Tarakeswar customer -> succeeds,
+    # assignment takes customer's branch (Tarakeswar), and NEITHER customer NOR staff branch is mutated.
+    res1 = await client.post(
+        "/api/v1/assignments",
+        json={
+            "customer_id": str(cust_tk.id),
+            "employee_id": str(emp_ar.id),
+            "shift": "day",
+            "start_time": "08:00",
+            "end_time": "20:00",
+            "start_date": "2026-12-10",
+            "end_date": "2026-12-12",
+            "customer_daily_rate": 700,
+            "employee_daily_rate": 400,
+        },
+        headers=auth_headers,
+    )
+    assert res1.status_code == 201, res1.text
+    asg1 = res1.json()["data"]
+    assert asg1["location_id"] == tk_id
+
+    refreshed_cust_tk = await Customer.get(cust_tk.id)
+    refreshed_emp_ar = await Employee.get(emp_ar.id)
+    assert refreshed_cust_tk.location_id == tk_id
+    assert refreshed_emp_ar.location_id == ar_id
+
+    # 2. Check deployment overview: Arambagh staff currently assigned in Tarakeswar
+    # must NOT appear as free/available in Arambagh.
+    dep_res = await client.get("/api/v1/assignments/deployment", headers=auth_headers)
+    assert dep_res.status_code == 200, dep_res.text
+    dep_branches = {b["location_id"]: b for b in dep_res.json()["data"]["branches"]}
+    ar_free_ids = {s["id"] for s in dep_branches[ar_id]["available_staff"]}
+    assert str(emp_ar.id) not in ar_free_ids
+
+    # 3. Scoped Tarakeswar branch manager can see cross-branch staff with all_branches=true
+    # and assign an Arambagh staff member to a Tarakeswar customer.
+    mgr_role = await Role.find_one({"slug": "manager"})
+    if mgr_role is None:
+        mgr_role = Role(
+            name="Manager",
+            slug="manager",
+            permissions=["employees:view", "customers:view", "assignments:view", "assignments:create", "assignments:update"],
+        )
+        await mgr_role.insert()
+    mgr = User(
+        name="TK Manager",
+        email="tk.manager.cross@example.com",
+        hashed_password=hash_password("ManagerPass123"),
+        role="manager",
+        location_ids=[tk_id],
+        is_active=True,
+    )
+    await mgr.insert()
+    tok, _, _ = create_access_token(str(mgr.id), {"email": mgr.email})
+    mgr_headers = {"Authorization": f"Bearer {tok}"}
+
+    scoped_emp_res = await client.get("/api/v1/employees", headers=mgr_headers)
+    assert scoped_emp_res.status_code == 200
+    scoped_ids = {e["id"] for e in scoped_emp_res.json()["data"]["items"]}
+    assert str(emp_ar.id) not in scoped_ids
+
+    all_emp_res = await client.get("/api/v1/employees?all_branches=true", headers=mgr_headers)
+    assert all_emp_res.status_code == 200
+    all_ids = {e["id"] for e in all_emp_res.json()["data"]["items"]}
+    assert str(emp_ar.id) in all_ids
+    assert str(emp_tk.id) in all_ids
+
+    res2 = await client.post(
+        "/api/v1/assignments",
+        json={
+            "customer_id": str(cust_tk.id),
+            "employee_id": str(emp_ar.id),
+            "shift": "night",
+            "start_time": "20:00",
+            "end_time": "08:00",
+            "start_date": "2026-12-15",
+            "end_date": "2026-12-16",
+            "customer_daily_rate": 700,
+            "employee_daily_rate": 400,
+        },
+        headers=mgr_headers,
+    )
+    assert res2.status_code == 201, res2.text
+    assert res2.json()["data"]["location_id"] == tk_id
+
+    # Same manager still cannot create an assignment for an out-of-scope Arambagh customer
+    res_forbidden = await client.post(
+        "/api/v1/assignments",
+        json={
+            "customer_id": str(cust_ar.id),
+            "employee_id": str(emp_ar.id),
+            "shift": "day",
+            "start_time": "08:00",
+            "end_time": "20:00",
+            "start_date": "2026-12-18",
+            "end_date": "2026-12-19",
+        },
+        headers=mgr_headers,
+    )
+    assert res_forbidden.status_code == 404
+
+    await mgr.delete()

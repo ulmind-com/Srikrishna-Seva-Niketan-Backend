@@ -472,6 +472,16 @@ async def deployment_overview(
     if actor.is_scoped:
         locations = [loc for loc in locations if str(loc.id) in actor.location_ids]
 
+    # Engagements across all branches that occupy staff today (or start later),
+    # so staff assigned to another branch aren't falsely marked as free here.
+    all_running = await Assignment.find(
+        {
+            "status": {"$in": [s.value for s in _OCCUPYING]},
+            "$or": [{"end_date": None}, {"end_date": {"$gte": today}}],
+        }
+    ).to_list()
+    global_busy_ids = {a.employee_id for a in all_running}
+
     branches: list[dict] = []
     for loc in locations:
         loc_id = str(loc.id)
@@ -480,18 +490,11 @@ async def deployment_overview(
             {"location_id": loc_id, "is_active": True}
         ).to_list()
 
-        # Engagements that still occupy someone today (or start later).
-        running = await Assignment.find(
-            {
-                "location_id": loc_id,
-                "status": {"$in": [s.value for s in _OCCUPYING]},
-                "$or": [{"end_date": None}, {"end_date": {"$gte": today}}],
-            }
-        ).to_list()
+        running = [a for a in all_running if a.location_id == loc_id]
         running.sort(key=lambda a: (a.end_date is None, a.end_date or dt.date.max))
 
         busy_ids = {a.employee_id for a in running}
-        free = [e for e in employees if str(e.id) not in busy_ids]
+        free = [e for e in employees if str(e.id) not in global_busy_ids]
 
         branches.append(
             {
@@ -556,32 +559,16 @@ async def create_assignment(
         raise BadRequestException("Employee not found")
     if employee.verification_status != StaffVerificationStatus.VERIFIED:
         raise BadRequestException("Cannot assign staff whose verification is pending or not verified. Please verify staff first.")
-    # Branch auto-alignment: ensure customer and staff are aligned to a valid branch
-    if not customer.location_id and employee.location_id:
-        customer.location_id = employee.location_id
-        await customer.save()
-    elif not employee.location_id and customer.location_id:
-        employee.location_id = customer.location_id
-        await employee.save()
-    elif (
-        customer.location_id
-        and employee.location_id
-        and customer.location_id != employee.location_id
-    ):
-        if not actor.is_scoped or employee.location_id in actor.location_ids:
-            customer.location_id = employee.location_id
-            await customer.save()
-        else:
-            raise BadRequestException("Staff and customer must belong to the same branch")
 
-    branch_id = customer.location_id or employee.location_id
+    # Staff and customers keep their own branches independently — never mutate
+    # customer.location_id or employee.location_id during assignment, and allow
+    # any verified staff from any branch to be assigned to any customer.
+    explicit_loc = (payload.location_id or "").strip() or None
+    branch_id = explicit_loc or customer.location_id or employee.location_id
     if not branch_id:
-        from app.models.location import Location
         first_loc = await Location.find_one({"is_active": True})
         if first_loc:
             branch_id = str(first_loc.id)
-            customer.location_id = branch_id
-            await customer.save()
 
     if branch_id:
         ensure_can_access(actor, branch_id)

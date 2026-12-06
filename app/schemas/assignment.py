@@ -249,7 +249,8 @@ class AssignmentCreate(BaseModel):
         if v == "" or v is None:
             return None
         return v
-    # location_id is derived from the customer/employee, not supplied directly.
+    # Optional branch override; defaults to customer's branch on create.
+    location_id: Optional[str] = None
 
 
 class AssignmentUpdate(BaseModel):
