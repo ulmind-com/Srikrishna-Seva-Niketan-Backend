@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.api.helpers import item_response, paginated_response
 from app.core.exceptions import BadRequestException
@@ -111,6 +111,39 @@ async def staff_statement(
     return success_response(data=data)
 
 
+@router.get("/staff-statement/pdf", summary="Download staff payment statement PDF from server")
+async def staff_statement_pdf(
+    employee_id: str = Query(..., description="Staff member ID"),
+    start: Optional[dt.date] = Query(None),
+    end: Optional[dt.date] = Query(None),
+    month: Optional[str] = Query(None),
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("payments", "view")),
+) -> Response:
+    from app.models.location import Location
+    from app.services.document_service import render_staff_payment_statement_pdf
+
+    if start and end and end < start:
+        raise BadRequestException("End date cannot be before start date")
+    emp = await _employees.get(employee_id)
+    if emp is None:
+        raise BadRequestException("Staff member not found")
+    ensure_can_access(actor, emp.location_id)
+    stmt = await finance_service.compute_staff_statement(emp, start=start, end=end, month=month)
+    loc = await Location.get(emp.location_id) if emp.location_id else None
+    branch_info = {"city": loc.city, "pincode": loc.pincode, "phone": loc.phone} if loc else None
+    pdf_bytes = await render_staff_payment_statement_pdf(stmt, branch_info=branch_info)
+    clean_name = "".join(ch if ch.isalnum() else "_" for ch in emp.name).strip("_")
+    p = stmt["period"]
+    disp = "inline" if inline else "attachment"
+    fname = f"staff_statement_{clean_name}_{p['start']}_to_{p['end']}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
+
+
 @router.get("/staff", summary="List staff salary payouts")
 async def list_staff_payments(
     params: PaginationParams = Depends(pagination_params),
@@ -173,6 +206,60 @@ async def delete_staff_payment(
     from app.services.dashboard_service import invalidate_dashboard_cache
     invalidate_dashboard_cache()
     return success_response(message="Staff payment deleted")
+
+
+@router.get("/staff/{payout_id}/voucher-pdf", summary="Download official staff salary payout voucher PDF from server")
+async def staff_voucher_pdf(
+    payout_id: str,
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("payments", "view")),
+) -> Response:
+    from app.services import payroll_service
+    from app.services.document_service import render_staff_voucher_pdf
+
+    payout = await _staff_payments.get_or_404(payout_id)
+    ensure_can_access(actor, payout.location_id)
+    emp = await _employees.get(payout.employee_id)
+
+    eff_month = payout.month or f"{payout.date.year:04d}-{payout.date.month:02d}"
+    salary_due = None
+    total_paid = None
+    remaining_amount = None
+    if emp is not None:
+        try:
+            first, last, days = payroll_service.parse_month(eff_month)
+            slip = await payroll_service.build_payslip(emp, first, last, days)
+            salary_due = slip["summary"]["net_payable"]
+            total_paid = slip["summary"]["paid_amount"]
+            remaining_amount = slip["summary"]["remaining_amount"]
+        except Exception:
+            pass
+
+    payload = {
+        "voucher_no": payout.voucher_no,
+        "employee_name": emp.name if emp else payout.employee_name,
+        "code": emp.code if emp else None,
+        "category": emp.category if emp else None,
+        "month": eff_month,
+        "amount": payout.amount,
+        "date": payout.date.isoformat(),
+        "mode": str(getattr(payout.mode, "value", payout.mode)),
+        "transaction_id": payout.transaction_id,
+        "paid_by": payout.paid_by,
+        "note": payout.note,
+        "salary_due": salary_due,
+        "total_paid": total_paid,
+        "remaining_amount": remaining_amount,
+    }
+    pdf_bytes = await render_staff_voucher_pdf(payload)
+    safe_no = (payout.voucher_no or "voucher").replace(" ", "-").lower()
+    safe_name = "".join(ch if ch.isalnum() else "-" for ch in str(payload["employee_name"] or "staff")).strip("-").lower()
+    disp = "inline" if inline else "attachment"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{safe_no}-{safe_name}.pdf"'},
+    )
 
 
 @router.get("/history", summary="Unified incoming & outgoing transaction history")
@@ -306,3 +393,54 @@ async def delete_payment(
     from app.services.dashboard_service import invalidate_dashboard_cache
     invalidate_dashboard_cache()
     return success_response(message="Payment deleted")
+
+
+@router.get("/{payment_id}/receipt-pdf", summary="Download official client payment receipt PDF from server")
+async def client_receipt_pdf(
+    payment_id: str,
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("payments", "view")),
+) -> Response:
+    from app.models.location import Location
+    from app.services.document_service import render_client_receipt_pdf
+
+    doc = await _payments.get_or_404(payment_id)
+    ensure_can_access(actor, doc.location_id)
+    cust = await _customers.get(doc.customer_id)
+    loc = await Location.get(doc.location_id) if doc.location_id else None
+
+    ledger = await finance_service.compute_client_ledger(
+        {"location_id": doc.location_id} if doc.location_id else {},
+        customer_id=doc.customer_id,
+    )
+    cust_row = next((c for c in ledger.get("customers", []) if c["customer_id"] == doc.customer_id), None)
+
+    payload = {
+        "receipt_no": doc.receipt_no,
+        "customer_name": cust.name if cust else doc.customer_name,
+        "phone": cust.phone if cust else None,
+        "location_name": loc.name if loc else None,
+        "branch_city": loc.city if loc else None,
+        "branch_pincode": loc.pincode if loc else None,
+        "branch_phone": loc.phone if loc else None,
+        "bill_no": doc.bill_no,
+        "bill_no_formatted": format_bill_no(doc.bill_no),
+        "amount": doc.amount,
+        "date": doc.date.isoformat(),
+        "mode": str(getattr(doc.mode, "value", doc.mode)),
+        "transaction_id": doc.transaction_id,
+        "note": doc.note,
+        "received_by": doc.received_by,
+        "invoiced_amount": cust_row.get("invoiced_amount") if cust_row else None,
+        "total_received": cust_row.get("received_amount") if cust_row else None,
+        "outstanding_amount": cust_row.get("outstanding_amount") if cust_row else None,
+    }
+    pdf_bytes = await render_client_receipt_pdf(payload)
+    safe_no = (doc.receipt_no or "receipt").replace(" ", "-").lower()
+    safe_cust = "".join(ch if ch.isalnum() else "-" for ch in str(payload["customer_name"] or "client")).strip("-").lower()
+    disp = "inline" if inline else "attachment"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{safe_no}-{safe_cust}.pdf"'},
+    )

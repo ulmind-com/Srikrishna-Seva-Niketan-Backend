@@ -5,11 +5,17 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.core.responses import success_response
 from app.dependencies.auth import ActorContext, require_permission
+from app.models.location import Location
 from app.services import report_service
+from app.services.document_service import (
+    render_duty_report_excel,
+    render_duty_report_pdf,
+    render_reports_summary_pdf,
+)
 
 router = APIRouter(prefix="/reports", tags=["Reports"])
 
@@ -90,3 +96,115 @@ async def send_daily_email_now(
 
     await send_daily_report()
     return success_response(message="Daily report emailed to the super admins")
+
+
+async def _branch_label(actor: ActorContext, location_id: Optional[str]) -> str:
+    if location_id and actor.can_access_location(location_id):
+        loc = await Location.get(location_id)
+        if loc:
+            return loc.name
+    if actor.is_scoped and actor.location_ids:
+        locs = await Location.find({}).to_list()
+        names = [l.name for l in locs if str(l.id) in actor.location_ids]
+        if names:
+            return ", ".join(names)
+    return "All Branches"
+
+
+@router.get("/summary-pdf", summary="Download P&L, payments & deployment summary PDF from server")
+async def report_summary_pdf(
+    start: Optional[dt.date] = Query(None),
+    end: Optional[dt.date] = Query(None),
+    location_id: Optional[str] = Query(None),
+    period_label: str = Query("Period"),
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("reports", "view")),
+) -> Response:
+    scope = _effective_scope(actor, location_id)
+    pnl = await report_service.profit_loss(scope, start, end)
+    payments = await report_service.customer_payments(scope, start, end)
+    distribution = await report_service.distribution(scope)
+    b_name = await _branch_label(actor, location_id)
+    s_str = start.isoformat() if start else "all"
+    e_str = end.isoformat() if end else "all"
+    pdf_bytes = await render_reports_summary_pdf(
+        period_label=period_label,
+        start=s_str,
+        end=e_str,
+        branch_name=b_name,
+        pnl=pnl,
+        payments=payments,
+        distribution=distribution,
+    )
+    safe_period = "".join(ch if ch.isalnum() else "-" for ch in period_label.lower()).strip("-")
+    disp = "inline" if inline else "attachment"
+    fname = f"report-{safe_period}-{s_str}_{e_str}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
+
+
+@router.get("/duties/pdf", summary="Download detailed duty & payment ledger PDF from server")
+async def report_duties_pdf(
+    start: Optional[dt.date] = Query(None),
+    end: Optional[dt.date] = Query(None),
+    payment_type: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    location_id: Optional[str] = Query(None),
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("reports", "view")),
+) -> Response:
+    scope = _effective_scope(actor, location_id)
+    data = await report_service.duty_report(
+        scope, start=start, end=end, payment_type=payment_type, status=status
+    )
+    b_name = await _branch_label(actor, location_id)
+    s_str = start.isoformat() if start else "all"
+    e_str = end.isoformat() if end else "all"
+    pdf_bytes = await render_duty_report_pdf(
+        items=data.get("items", []),
+        summary=data.get("summary"),
+        start=s_str,
+        end=e_str,
+        branch_name=b_name,
+    )
+    disp = "inline" if inline else "attachment"
+    fname = f"detailed_duty_report_{s_str}_to_{e_str}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
+
+
+@router.get("/duties/excel", summary="Download detailed duty & payment ledger Excel (.xlsx) from server")
+async def report_duties_excel(
+    start: Optional[dt.date] = Query(None),
+    end: Optional[dt.date] = Query(None),
+    payment_type: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    location_id: Optional[str] = Query(None),
+    actor: ActorContext = Depends(require_permission("reports", "view")),
+) -> Response:
+    scope = _effective_scope(actor, location_id)
+    data = await report_service.duty_report(
+        scope, start=start, end=end, payment_type=payment_type, status=status
+    )
+    b_name = await _branch_label(actor, location_id)
+    s_str = start.isoformat() if start else "all"
+    e_str = end.isoformat() if end else "all"
+    xlsx_bytes = await render_duty_report_excel(
+        items=data.get("items", []),
+        summary=data.get("summary"),
+        start=s_str,
+        end=e_str,
+        branch_name=b_name,
+    )
+    fname = f"detailed_duty_report_{s_str}_to_{e_str}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )

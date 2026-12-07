@@ -8,7 +8,7 @@ import logging
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
 
 from app.api.helpers import item_response, paginated_response
@@ -455,16 +455,8 @@ async def daily_roster(
     )
 
 
-@router.get("/deployment", summary="Branch-wise staff deployment overview")
-async def deployment_overview(
-    actor: ActorContext = Depends(require_permission("assignments", "view")),
-) -> dict:
-    """Who is deployed, who is free — per branch.
-
-    Super-admins see every branch; a branch-scoped manager sees only their own,
-    so the same screen answers "how many of my staff are out, how many are left,
-    and how many days until each one is back".
-    """
+async def _compute_deployment_data(actor: ActorContext) -> dict:
+    """Compute branch-wise staff deployment overview + free staff details."""
     await sync_expired_assignments()
     today = dt.datetime.combine(today_ist(), dt.time.min)
 
@@ -472,8 +464,6 @@ async def deployment_overview(
     if actor.is_scoped:
         locations = [loc for loc in locations if str(loc.id) in actor.location_ids]
 
-    # Engagements across all branches that occupy staff today (or start later),
-    # so staff assigned to another branch aren't falsely marked as free here.
     all_running = await Assignment.find(
         {
             "status": {"$in": [s.value for s in _OCCUPYING]},
@@ -485,14 +475,9 @@ async def deployment_overview(
     branches: list[dict] = []
     for loc in locations:
         loc_id = str(loc.id)
-
-        employees = await Employee.find(
-            {"location_id": loc_id, "is_active": True}
-        ).to_list()
-
+        employees = await Employee.find({"location_id": loc_id, "is_active": True}).to_list()
         running = [a for a in all_running if a.location_id == loc_id]
         running.sort(key=lambda a: (a.end_date is None, a.end_date or dt.date.max))
-
         busy_ids = {a.employee_id for a in running}
         free = [e for e in employees if str(e.id) not in global_busy_ids]
 
@@ -533,7 +518,35 @@ async def deployment_overview(
         "available_count": sum(b["available_count"] for b in branches),
         "branches": len(branches),
     }
-    return success_response(data={"totals": totals, "branches": branches})
+    return {"totals": totals, "branches": branches}
+
+
+@router.get("/deployment", summary="Branch-wise staff deployment overview")
+async def deployment_overview(
+    actor: ActorContext = Depends(require_permission("assignments", "view")),
+) -> dict:
+    """Who is deployed, who is free — per branch."""
+    return success_response(data=await _compute_deployment_data(actor))
+
+
+@router.get("/deployment/pdf", summary="Download branch-wise available staff report PDF")
+async def deployment_overview_pdf(
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("assignments", "view")),
+) -> Response:
+    from app.services.document_service import render_deployment_report_pdf
+
+    data = await _compute_deployment_data(actor)
+    pdf_bytes = await render_deployment_report_pdf(
+        branches=data["branches"], totals=data["totals"]
+    )
+    disp = "inline" if inline else "attachment"
+    fname = f"available_staff_report_{today_ist().isoformat()}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
 
 
 @router.get("/{assignment_id}", summary="Get assignment")
@@ -802,6 +815,138 @@ async def issue_bill(
         doc.touch()
         await doc.save()
     return success_response(data={"bill_no": doc.bill_no, "bill_no_formatted": format_bill_no(doc.bill_no)})
+
+
+@router.get("/{assignment_id}/bill-pdf", summary="Generate official customer bill PDF for an assignment")
+async def assignment_bill_pdf(
+    assignment_id: str,
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("assignments", "view")),
+) -> Response:
+    from app.schemas.assignment import _format_shift
+    from app.services.document_service import render_general_bill_pdf
+
+    doc = await _assignments.get_or_404(assignment_id)
+    ensure_can_access(actor, doc.location_id)
+    if doc.end_date is None and doc.status not in (
+        AssignmentStatus.COMPLETED,
+        AssignmentStatus.REPLACED,
+    ):
+        raise BadRequestException(
+            "Work is still ongoing — use General Bill for monthly ongoing billing, or set an end date first."
+        )
+    if doc.bill_no is None:
+        doc.bill_no = await _next_bill_no()
+        doc.touch()
+        await doc.save()
+
+    cust = await Customer.get(doc.customer_id)
+    loc = await Location.get(doc.location_id) if doc.location_id else None
+    if loc is None and cust and cust.location_id:
+        loc = await Location.get(cust.location_id)
+
+    # Include all closed/replaced duties for this customer in the same month (consolidated)
+    target_ym = doc.start_date.strftime("%Y-%m")
+    cust_asgs = await Assignment.find(
+        {"customer_id": doc.customer_id, "status": {"$ne": AssignmentStatus.CANCELLED.value}}
+    ).to_list()
+    matching = [
+        a
+        for a in cust_asgs
+        if (a.end_date is not None or a.status in (AssignmentStatus.COMPLETED, AssignmentStatus.REPLACED))
+        and (
+            a.start_date.strftime("%Y-%m") == target_ym
+            or (a.end_date is not None and a.end_date.strftime("%Y-%m") == target_ym)
+        )
+    ]
+    if not matching:
+        matching = [doc]
+    matching.sort(key=lambda x: x.start_date)
+
+    from bson import ObjectId
+    emp_oids = [ObjectId(a.employee_id) for a in matching if ObjectId.is_valid(a.employee_id)]
+    emp_map = {str(e.id): e for e in await Employee.find({"_id": {"$in": emp_oids}}).to_list()}
+
+    line_items = []
+    total_days = 0.0
+    total_amount = 0
+    emp_names = []
+    for a in matching:
+        days = a.days_worked if a.days_worked is not None else calculate_duty_days(
+            a.start_date,
+            a.end_date or today_ist(),
+            a.start_time,
+            a.end_time,
+            a.shift,
+            a.duty_breaks,
+            a.shift_windows,
+            is_handover=(a.status == AssignmentStatus.REPLACED),
+        )
+        rate = a.customer_daily_rate or 0
+        if not rate and a.customer_rate and days > 0:
+            rate = int(round(a.customer_rate / days))
+        amt = a.customer_rate if a.customer_rate is not None else int(round(rate * days))
+        emp = emp_map.get(a.employee_id)
+        e_name = emp.name if emp else a.employee_name
+        if e_name and e_name not in emp_names:
+            emp_names.append(e_name)
+        total_days = round(total_days + days, 2)
+        total_amount += amt
+        line_items.append(
+            {
+                "assignment_id": str(a.id),
+                "employee_id": a.employee_id,
+                "employee_name": e_name,
+                "employee_code": emp.code if emp else None,
+                "employee_category": emp.category if emp else None,
+                "from": a.start_date.isoformat(),
+                "to": (a.end_date or today_ist()).isoformat(),
+                "from_time": a.start_time,
+                "to_time": a.end_time,
+                "is_ongoing": a.end_date is None and a.status in (AssignmentStatus.ACTIVE, AssignmentStatus.SCHEDULED),
+                "shift": a.shift.value,
+                "shift_label": _format_shift(a.shift, a.start_time, a.end_time, a.shift_windows),
+                "start_time": a.start_time,
+                "end_time": a.end_time,
+                "assignment_start_date": a.start_date.isoformat(),
+                "assignment_start_time": a.start_time,
+                "assignment_end_date": a.end_date.isoformat() if a.end_date else None,
+                "assignment_end_time": a.end_time,
+                "days": days,
+                "daily_rate": rate,
+                "amount": amt,
+                "is_replacement": a.is_replacement,
+                "replacement_reason": a.replacement_reason,
+                "replacement_for_employee_name": a.replacement_for_employee_name,
+                "replaced_by_employee_name": a.replaced_by_employee_name,
+            }
+        )
+
+    bill_payload = {
+        "bill_no": doc.bill_no,
+        "bill_no_formatted": format_bill_no(doc.bill_no),
+        "customer_id": doc.customer_id,
+        "customer_name": cust.name if cust else doc.customer_name,
+        "customer_address": (cust.address if cust else None) or doc.address,
+        "location_id": doc.location_id,
+        "location_name": loc.name if loc else None,
+        "branch_city": loc.city if loc else None,
+        "branch_pincode": loc.pincode if loc else None,
+        "branch_phone": loc.phone if loc else None,
+        "employee_name": ", ".join(emp_names),
+        "line_items": line_items,
+        "total_days": total_days,
+        "total_amount": total_amount,
+    }
+    pdf_bytes = await render_general_bill_pdf([bill_payload])
+    clean_cust = "".join(ch if ch.isalnum() else "_" for ch in str(bill_payload["customer_name"] or "Client")).strip("_")
+    disp = "inline" if inline else "attachment"
+    fname = f"Bill_{clean_cust}_{bill_payload['bill_no_formatted'] or doc.bill_no}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
 
 
 class AdminCompleteAssignmentRequest(BaseModel):

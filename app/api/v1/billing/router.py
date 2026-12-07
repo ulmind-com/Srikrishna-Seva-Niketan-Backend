@@ -13,7 +13,7 @@ from typing import Optional
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
 
 from app.core.exceptions import BadRequestException
@@ -26,6 +26,10 @@ from app.models.employee import Employee
 from app.models.enums import AssignmentStatus, ShiftType
 from app.models.location import Location
 from app.schemas.assignment import _format_shift, calculate_duty_days
+from app.services.document_service import (
+    render_general_bill_excel,
+    render_general_bill_pdf,
+)
 from app.utils.bill_number import (
     ensure_clean_monthly_bill_sequence,
     format_bill_no,
@@ -367,6 +371,45 @@ class IssueMonthlyBillRequest(BaseModel):
     employee_id: Optional[str] = None
 
 
+async def _issue_or_reuse_bill(
+    customer_id: str,
+    group: dict,
+    period_key: str,
+    employee_id: Optional[str] = None,
+) -> tuple[int, str]:
+    """Allocate or reuse a sequential bill number for one customer+period."""
+    key = f"{customer_id}:{period_key}"
+    existing = await MonthlyBill.find_one({"key": key})
+    if existing is None and employee_id:
+        existing = await MonthlyBill.find_one(
+            {"key": f"{employee_id}:{customer_id}:{period_key}"}
+        )
+    if existing is not None:
+        if (
+            existing.total_days != group.get("total_days")
+            or existing.total_amount != group.get("total_amount")
+        ):
+            existing.total_days = group.get("total_days")
+            existing.total_amount = group.get("total_amount")
+            existing.touch()
+            await existing.save()
+        return existing.bill_no, format_bill_no(existing.bill_no) or str(existing.bill_no)
+
+    bill_no = await _next_monthly_bill_no()
+    mb = MonthlyBill(
+        key=key,
+        employee_id=employee_id or group.get("employee_id") or "multiple",
+        customer_id=customer_id,
+        location_id=group.get("location_id"),
+        month=period_key,
+        bill_no=bill_no,
+        total_days=group.get("total_days"),
+        total_amount=group.get("total_amount"),
+    )
+    await mb.insert()
+    return bill_no, format_bill_no(bill_no) or str(bill_no)
+
+
 @router.post("/monthly/issue", summary="Allocate a monthly bill number")
 @router.post("/issue", summary="Allocate a general bill number")
 async def issue_monthly_bill(
@@ -382,42 +425,81 @@ async def issue_monthly_bill(
         payload.month, payload.start_date, payload.end_date
     )
 
-    # Recompute the customer's consolidated bill so scope & live duty totals are always honest.
     bills = await _compute_bills(actor, m_start, m_end, None, payload.customer_id, period_key)
     group = next((b for b in bills if b["customer_id"] == payload.customer_id), None)
     if group is None:
         raise BadRequestException("No billable duty for this customer in this period")
 
-    key = f"{payload.customer_id}:{period_key}"
-    existing = await MonthlyBill.find_one({"key": key})
-    if existing is None and payload.employee_id:
-        existing = await MonthlyBill.find_one(
-            {"key": f"{payload.employee_id}:{payload.customer_id}:{period_key}"}
-        )
-    if existing is not None:
-        # Keep stored snapshot updated if new shifts/replacements were added for the same period.
-        if (
-            existing.total_days != group.get("total_days")
-            or existing.total_amount != group.get("total_amount")
-        ):
-            existing.total_days = group.get("total_days")
-            existing.total_amount = group.get("total_amount")
-            existing.touch()
-            await existing.save()
-        return success_response(
-            data={"bill_no": existing.bill_no, "bill_no_formatted": format_bill_no(existing.bill_no)}
-        )
-
-    bill_no = await _next_monthly_bill_no()
-    mb = MonthlyBill(
-        key=key,
-        employee_id=payload.employee_id or group.get("employee_id") or "multiple",
-        customer_id=payload.customer_id,
-        location_id=group.get("location_id"),
-        month=period_key,
-        bill_no=bill_no,
-        total_days=group.get("total_days"),
-        total_amount=group.get("total_amount"),
+    bill_no, formatted = await _issue_or_reuse_bill(
+        payload.customer_id, group, period_key, payload.employee_id
     )
-    await mb.insert()
-    return success_response(data={"bill_no": bill_no, "bill_no_formatted": format_bill_no(bill_no)})
+    return success_response(data={"bill_no": bill_no, "bill_no_formatted": formatted})
+
+
+@router.get("/monthly/pdf", summary="Generate official General / Monthly Bill PDF on server")
+@router.get("/general/pdf", summary="Generate General Bill PDF on server")
+async def monthly_bills_pdf(
+    month: Optional[str] = Query(None, description="Billing month, YYYY-MM"),
+    start_date: Optional[dt.date] = Query(None, description="Custom start date (inclusive)"),
+    end_date: Optional[dt.date] = Query(None, description="Custom end date (inclusive)"),
+    location_id: Optional[str] = Query(None),
+    customer_id: Optional[str] = Query(None),
+    inline: bool = Query(False, description="Render inline for iframe preview instead of download"),
+    actor: ActorContext = Depends(require_permission("assignments", "view")),
+) -> Response:
+    db = MonthlyBill.get_motor_collection().database
+    await ensure_clean_monthly_bill_sequence(db)
+    await prune_orphan_monthly_bills(db)
+
+    m_start, m_end, label, period_key = _resolve_period(month, start_date, end_date)
+    bills = await _compute_bills(actor, m_start, m_end, location_id, customer_id, period_key)
+    if not bills:
+        raise BadRequestException("No billable duty found for this period")
+
+    # Ensure every rendered bill carries an issued sequential DB bill number
+    for b in bills:
+        if b.get("bill_no") is None:
+            bn, bf = await _issue_or_reuse_bill(
+                b["customer_id"], b, period_key, b.get("employee_id")
+            )
+            b["bill_no"] = bn
+            b["bill_no_formatted"] = bf
+
+    pdf_bytes = await render_general_bill_pdf(bills)
+    if len(bills) == 1:
+        b0 = bills[0]
+        clean_cust = "".join(ch if ch.isalnum() else "_" for ch in str(b0.get("customer_name") or "Client")).strip("_")
+        tag = b0.get("bill_no_formatted") or format_bill_no(b0.get("bill_no")) or "bill"
+        fname = f"Bill_{clean_cust}_{tag}.pdf"
+    else:
+        fname = f"General_Bills_{period_key}.pdf"
+    disp = "inline" if inline else "attachment"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
+
+
+@router.get("/monthly/excel", summary="Export General / Monthly Bills Excel (.xlsx) from server")
+@router.get("/general/excel", summary="Export General Bills Excel (.xlsx) from server")
+async def monthly_bills_excel(
+    month: Optional[str] = Query(None, description="Billing month, YYYY-MM"),
+    start_date: Optional[dt.date] = Query(None, description="Custom start date (inclusive)"),
+    end_date: Optional[dt.date] = Query(None, description="Custom end date (inclusive)"),
+    location_id: Optional[str] = Query(None),
+    customer_id: Optional[str] = Query(None),
+    actor: ActorContext = Depends(require_permission("assignments", "view")),
+) -> Response:
+    m_start, m_end, label, period_key = _resolve_period(month, start_date, end_date)
+    bills = await _compute_bills(actor, m_start, m_end, location_id, customer_id, period_key)
+    if not bills:
+        raise BadRequestException("No billable duty found for this period")
+
+    xlsx_bytes = render_general_bill_excel(label, bills)
+    fname = f"general_bills_{period_key}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )

@@ -13,7 +13,7 @@ import datetime as dt
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.api.helpers import item_response, paginated_response
 from app.core.exceptions import BadRequestException
@@ -363,14 +363,13 @@ async def delete_attendance(
 # Payslips
 # --------------------------------------------------------------------------
 
-@router.get("/payslip", summary="One employee's payslip / attendance statement")
-async def get_payslip(
-    employee_id: str = Query(...),
-    month: Optional[str] = Query(None, description="YYYY-MM; defaults to this month."),
-    start_date: Optional[dt.date] = Query(None, description="Custom start date (inclusive)"),
-    end_date: Optional[dt.date] = Query(None, description="Custom end date (inclusive)"),
-    actor: ActorContext = Depends(require_permission("payroll", "view")),
-) -> dict:
+async def _compute_employee_payslip(
+    employee_id: str,
+    month: Optional[str],
+    start_date: Optional[dt.date],
+    end_date: Optional[dt.date],
+    actor: ActorContext,
+) -> tuple[Employee, dict]:
     employee = await _employees.get(employee_id)
     if employee is None:
         raise BadRequestException("Employee not found")
@@ -391,14 +390,77 @@ async def get_payslip(
     else:
         first, last, days = _month_bounds(month)
 
-    # Auto-fill present days from this staff member's duties before reading.
-    await payroll_service.materialize_from_assignments(
-        first, last, [employee.location_id] if employee.location_id else None
-    )
+    # Materialize across all branches so cross-branch duties also reflect in payslip/statement
+    await payroll_service.materialize_from_assignments(first, last, None)
     data = await payroll_service.build_payslip(
         employee, first, last, days, is_custom_range=is_custom
     )
+    return employee, data
+
+
+@router.get("/payslip", summary="One employee's payslip / attendance statement")
+async def get_payslip(
+    employee_id: str = Query(...),
+    month: Optional[str] = Query(None, description="YYYY-MM; defaults to this month."),
+    start_date: Optional[dt.date] = Query(None, description="Custom start date (inclusive)"),
+    end_date: Optional[dt.date] = Query(None, description="Custom end date (inclusive)"),
+    actor: ActorContext = Depends(require_permission("payroll", "view")),
+) -> dict:
+    _, data = await _compute_employee_payslip(employee_id, month, start_date, end_date, actor)
     return success_response(data=data)
+
+
+@router.get("/payslip/pdf", summary="Download staff monthly/date-range salary slip PDF from server")
+async def download_payslip_pdf(
+    employee_id: str = Query(...),
+    month: Optional[str] = Query(None),
+    start_date: Optional[dt.date] = Query(None),
+    end_date: Optional[dt.date] = Query(None),
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("payroll", "view")),
+) -> Response:
+    from app.services.document_service import render_payslip_pdf
+
+    emp, slip = await _compute_employee_payslip(employee_id, month, start_date, end_date, actor)
+    pdf_bytes = await render_payslip_pdf(slip)
+    p = slip["period"]
+    slug = p["month"] if (p["start"] == f"{p['month']}-01" and not (start_date and end_date)) else f"{p['start']}_to_{p['end']}"
+    clean_name = "".join(ch if ch.isalnum() else "_" for ch in emp.name).strip("_")
+    disp = "inline" if inline else "attachment"
+    fname = f"payslip_{clean_name}_{slug}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
+
+
+@router.get("/attendance/statement/pdf", summary="Download staff duty & attendance statement PDF from server")
+async def download_attendance_statement_pdf(
+    employee_id: str = Query(...),
+    month: Optional[str] = Query(None),
+    start_date: Optional[dt.date] = Query(None),
+    end_date: Optional[dt.date] = Query(None),
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("payroll", "view")),
+) -> Response:
+    from app.models.location import Location
+    from app.services.document_service import render_attendance_statement_pdf
+
+    emp, slip = await _compute_employee_payslip(employee_id, month, start_date, end_date, actor)
+    loc = await Location.get(emp.location_id) if emp.location_id else None
+    pdf_bytes = await render_attendance_statement_pdf(
+        slip, branch_phone=loc.phone if loc else None
+    )
+    p = slip["period"]
+    clean_name = "".join(ch if ch.isalnum() else "_" for ch in emp.name).strip("_")
+    disp = "inline" if inline else "attachment"
+    fname = f"statement_{clean_name}_{p['start']}_{p['end']}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
 
 
 @router.get("/payslips", summary="Payroll run (all staff, month or custom date range)")
