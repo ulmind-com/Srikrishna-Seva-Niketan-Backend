@@ -1210,6 +1210,220 @@ async def render_client_receipt_pdf(data: dict, org: Optional[dict] = None) -> b
     return buf.getvalue()
 
 
+async def render_expense_voucher_pdf(data: dict, org: Optional[dict] = None) -> bytes:
+    """Render A5 Landscape Official Operating / Travel / Staff Expense Voucher PDF (EXP-XXX)."""
+    if org is None:
+        org = await get_org_context()
+    sig_bytes = await _fetch_image_bytes(org.get("signature_url"))
+    st = _styles()
+
+    buf = io.BytesIO()
+    page_sz = landscape(A5)
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=page_sz,
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=22 * mm,
+        bottomMargin=12 * mm,
+        title=f"Expense Voucher {data.get('voucher_no') or ''}",
+    )
+    avail_w = page_sz[0] - doc.leftMargin - doc.rightMargin
+
+    def _on_page(canvas, d):
+        _draw_banner_canvas(
+            canvas,
+            d,
+            org_name=org["org_name"],
+            subtitle="Operating & Miscellaneous Expense Payment Voucher",
+            right_title="EXPENSE VOUCHER",
+            right_sub=str(data.get("voucher_no") or "EXP-DRAFT"),
+            banner_color=C_AMBER,
+            footer_text=f"{org['org_name']}   |   Official Expense Voucher",
+        )
+
+    story: List[Any] = []
+    mode_lbl = str(data.get("mode") or "cash").replace("_", " ").upper()
+    if data.get("transaction_id"):
+        mode_lbl += f" (Ref: {data['transaction_id']})"
+    cat_title = str(data.get("category") or "Expense").replace("_", " ").title()
+    branch_line = "  |  ".join(
+        p
+        for p in (
+            data.get("location_name"),
+            data.get("branch_city"),
+            f"Mob: {data['branch_phone']}" if data.get("branch_phone") else None,
+        )
+        if p
+    )
+
+    left_html = (
+        "<font size='7.5' color='#64748b'><b>EXPENSE HEAD / CATEGORY</b></font><br/>"
+        f"<font size='12'><b>{escape(cat_title)}</b></font>"
+    )
+    if data.get("employee_name"):
+        left_html += f"<br/><font size='8.5' color='#475569'>Staff Linked: <b>{escape(str(data['employee_name']))}</b></font>"
+    if branch_line:
+        left_html += f"<br/><font size='8' color='#64748b'>{escape(branch_line)}</font>"
+
+    right_html = (
+        "<font size='7.5' color='#64748b'><b>VOUCHER DETAILS</b></font><br/>"
+        f"<font size='9'><b>Date: {escape(format_slash_date(data.get('date') or now_ist().date()))}</b></font><br/>"
+        f"<font size='8.5' color='#64748b'>Voucher: <b>{escape(str(data.get('voucher_no') or 'EXP'))}</b></font><br/>"
+        f"<font size='8.5' color='#64748b'>Mode: {escape(mode_lbl)}</font>"
+    )
+
+    info_tbl = Table([[_pr(left_html, st["normal"]), _pr(right_html, st["right"])]], colWidths=[avail_w * 0.55, avail_w * 0.45])
+    info_tbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+    story.append(info_tbl)
+    story.append(Spacer(1, 5 * mm))
+
+    amt_left = (
+        "<font size='8' color='#b45309'><b>EXPENSE AMOUNT PAID</b></font><br/>"
+        f"<font size='16' color='#b45309'><b>{escape(format_inr(data.get('amount', 0)))}</b></font>"
+    )
+    amt_right = (
+        f"<font size='8.5'>Category: <b>{escape(cat_title)}</b>"
+        + (f"  |  Paid By: <b>{escape(str(data['paid_by']))}</b>" if data.get("paid_by") else "")
+        + "</font>"
+    )
+
+    box_tbl = Table([[_pr(amt_left, st["normal"]), _pr(amt_right, st["right"])]], colWidths=[avail_w * 0.42, avail_w * 0.58])
+    box_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), C_AMBER_BG),
+                ("BOX", (0, 0), (-1, -1), 1.0, C_AMBER),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+            ]
+        )
+    )
+    story.append(box_tbl)
+
+    if data.get("note"):
+        story.append(Spacer(1, 3.5 * mm))
+        story.append(_pr(f"<font size='8.5' color='#475569'><i>Details / Note: {escape(str(data['note']))}</i></font>", st["normal"]))
+
+    story.append(Spacer(1, 8 * mm))
+    gen_str = f"Generated {now_ist().strftime('%d/%m/%Y %I:%M %p')} IST"
+    if data.get("paid_by"):
+        gen_str += f"  |  Authorized by: {data['paid_by']}"
+    sig_flow = _rl_image(sig_bytes, 30 * mm, 9 * mm) or Spacer(30 * mm, 9 * mm)
+    right_sig = Table([[sig_flow], [_p("Authorized Signature", st["right"])]], colWidths=[avail_w * 0.38])
+    right_sig.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "RIGHT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+
+    foot_tbl2 = Table([[_p(gen_str, st["muted"]), right_sig]], colWidths=[avail_w * 0.62, avail_w * 0.38])
+    foot_tbl2.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+    story.append(foot_tbl2)
+
+    doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
+    return buf.getvalue()
+
+
+async def render_expense_statement_pdf(
+    *,
+    ledger: dict,
+    start: str,
+    end: str,
+    branch_name: str,
+    org: Optional[dict] = None,
+) -> bytes:
+    """Render Date-wise & Category-wise Operating + Duty Expense Statement PDF."""
+    if org is None:
+        org = await get_org_context()
+    st = _styles()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=portrait(A4),
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=22 * mm,
+        bottomMargin=14 * mm,
+        title=f"Expense Statement {start} to {end}",
+    )
+    avail_w = A4[0] - doc.leftMargin - doc.rightMargin
+
+    def _on_page(canvas, d):
+        _draw_banner_canvas(
+            canvas,
+            d,
+            org_name=org["org_name"],
+            subtitle="Date-wise Operating, Office, Fuel, Travel & Staff Expense Statement",
+            right_title="EXPENSE STATEMENT",
+            right_sub=f"{start} to {end}",
+            banner_color=C_AMBER,
+        )
+
+    s = ledger.get("summary") or {}
+    story: List[Any] = [
+        _p(
+            f"Period: {start} to {end}   |   Branch: {branch_name}   |   "
+            f"Vouchers: {s.get('count', 0)}   |   Generated: {now_ist().strftime('%d/%m/%Y %I:%M %p')} IST",
+            st["muted"],
+        ),
+        Spacer(1, 3 * mm),
+    ]
+
+    kpi_rows = [
+        [_p("Operating Expenses", st["th_c"]), _p("Assignment Duty Exp.", st["th_c"]), _p("Combined Total Expenses", st["th_c"])],
+        [
+            _p(format_inr(s.get("operating_total", 0)), st["center_bold"]),
+            _p(format_inr(s.get("duty_expense_total", 0)), st["center_bold"]),
+            _p(format_inr(s.get("combined_total", 0)), st["center_bold"]),
+        ],
+    ]
+    kt = Table(kpi_rows, colWidths=[avail_w / 3.0] * 3)
+    kt.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_AMBER), ("GRID", (0, 0), (-1, -1), 0.4, C_BORDER), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+    story.extend([kt, Spacer(1, 4 * mm)])
+
+    by_cat = s.get("by_category") or {}
+    if by_cat:
+        crows = [[_p("Expense Category", st["th"]), _p("Total Amount", st["th_r"])]] + [
+            [_p(str(k).replace("_", " ").title(), st["normal"]), _p(format_inr(v), st["right_bold"])]
+            for k, v in by_cat.items()
+        ]
+        ct = Table(crows, colWidths=[avail_w * 0.65, avail_w * 0.35])
+        ct.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_SLATE), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, C_LIGHT_BG]), ("GRID", (0, 0), (-1, -1), 0.4, C_BORDER), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        story.extend([ct, Spacer(1, 4 * mm)])
+
+    items = ledger.get("items") or []
+    erows: List[List[Any]] = [
+        [_p(h, st["th"]) for h in ("Date", "Voucher", "Category", "Staff / Branch", "Mode / Note")] + [_p("Amount", st["th_r"])]
+    ]
+    for it in items:
+        staff_b = " · ".join(x for x in (it.get("employee_name"), it.get("location_name")) if x)
+        mode_n = str(it.get("mode") or "cash").replace("_", " ").upper()
+        if it.get("note"):
+            mode_n += f"\n{it['note']}"
+        erows.append([
+            _p(format_slash_date(it.get("date")), st["small"]),
+            _p(str(it.get("voucher_no") or "EXP"), st["bold_sm"]),
+            _p(str(it.get("category") or "").replace("_", " ").title(), st["small"]),
+            _p(staff_b or "—", st["small"]),
+            _p(mode_n, st["small"]),
+            _p(format_inr(it.get("amount", 0)), st["right_bold"]),
+        ])
+    if not items:
+        erows.append([_p("No operating expenses recorded in this period.", st["muted"]), _p("", st["small"]), _p("", st["small"]), _p("", st["small"]), _p("", st["small"]), _p("", st["small"])])
+
+    et = Table(
+        erows,
+        colWidths=[avail_w * 0.13, avail_w * 0.12, avail_w * 0.18, avail_w * 0.20, avail_w * 0.23, avail_w * 0.14],
+        repeatRows=1,
+    )
+    et.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_PRIMARY), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, C_LIGHT_BG]), ("GRID", (0, 0), (-1, -1), 0.35, C_BORDER), ("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+    story.append(et)
+
+    doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
+    return buf.getvalue()
+
+
 async def render_staff_voucher_pdf(data: dict, org: Optional[dict] = None) -> bytes:
     """Render A5 Landscape Official Staff Salary Payout Voucher PDF (PAY-XXX)."""
     if org is None:
@@ -1305,6 +1519,220 @@ async def render_staff_voucher_pdf(data: dict, org: Optional[dict] = None) -> by
     foot_tbl = Table([[_p(gen_str, st["muted"]), right_sig]], colWidths=[avail_w * 0.62, avail_w * 0.38])
     foot_tbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
     story.append(foot_tbl)
+
+    doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
+    return buf.getvalue()
+
+
+async def render_expense_voucher_pdf(data: dict, org: Optional[dict] = None) -> bytes:
+    """Render A5 Landscape Official Operating / Travel / Staff Expense Voucher PDF (EXP-XXX)."""
+    if org is None:
+        org = await get_org_context()
+    sig_bytes = await _fetch_image_bytes(org.get("signature_url"))
+    st = _styles()
+
+    buf = io.BytesIO()
+    page_sz = landscape(A5)
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=page_sz,
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=22 * mm,
+        bottomMargin=12 * mm,
+        title=f"Expense Voucher {data.get('voucher_no') or ''}",
+    )
+    avail_w = page_sz[0] - doc.leftMargin - doc.rightMargin
+
+    def _on_page(canvas, d):
+        _draw_banner_canvas(
+            canvas,
+            d,
+            org_name=org["org_name"],
+            subtitle="Operating & Miscellaneous Expense Payment Voucher",
+            right_title="EXPENSE VOUCHER",
+            right_sub=str(data.get("voucher_no") or "EXP-DRAFT"),
+            banner_color=C_AMBER,
+            footer_text=f"{org['org_name']}   |   Official Expense Voucher",
+        )
+
+    story: List[Any] = []
+    mode_lbl = str(data.get("mode") or "cash").replace("_", " ").upper()
+    if data.get("transaction_id"):
+        mode_lbl += f" (Ref: {data['transaction_id']})"
+    cat_title = str(data.get("category") or "Expense").replace("_", " ").title()
+    branch_line = "  |  ".join(
+        p
+        for p in (
+            data.get("location_name"),
+            data.get("branch_city"),
+            f"Mob: {data['branch_phone']}" if data.get("branch_phone") else None,
+        )
+        if p
+    )
+
+    left_html = (
+        "<font size='7.5' color='#64748b'><b>EXPENSE HEAD / CATEGORY</b></font><br/>"
+        f"<font size='12'><b>{escape(cat_title)}</b></font>"
+    )
+    if data.get("employee_name"):
+        left_html += f"<br/><font size='8.5' color='#475569'>Staff Linked: <b>{escape(str(data['employee_name']))}</b></font>"
+    if branch_line:
+        left_html += f"<br/><font size='8' color='#64748b'>{escape(branch_line)}</font>"
+
+    right_html = (
+        "<font size='7.5' color='#64748b'><b>VOUCHER DETAILS</b></font><br/>"
+        f"<font size='9'><b>Date: {escape(format_slash_date(data.get('date') or now_ist().date()))}</b></font><br/>"
+        f"<font size='8.5' color='#64748b'>Voucher: <b>{escape(str(data.get('voucher_no') or 'EXP'))}</b></font><br/>"
+        f"<font size='8.5' color='#64748b'>Mode: {escape(mode_lbl)}</font>"
+    )
+
+    info_tbl = Table([[_pr(left_html, st["normal"]), _pr(right_html, st["right"])]], colWidths=[avail_w * 0.55, avail_w * 0.45])
+    info_tbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+    story.append(info_tbl)
+    story.append(Spacer(1, 5 * mm))
+
+    amt_left = (
+        "<font size='8' color='#b45309'><b>EXPENSE AMOUNT PAID</b></font><br/>"
+        f"<font size='16' color='#b45309'><b>{escape(format_inr(data.get('amount', 0)))}</b></font>"
+    )
+    amt_right = (
+        f"<font size='8.5'>Category: <b>{escape(cat_title)}</b>"
+        + (f"  |  Paid By: <b>{escape(str(data['paid_by']))}</b>" if data.get("paid_by") else "")
+        + "</font>"
+    )
+
+    box_tbl = Table([[_pr(amt_left, st["normal"]), _pr(amt_right, st["right"])]], colWidths=[avail_w * 0.42, avail_w * 0.58])
+    box_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), C_AMBER_BG),
+                ("BOX", (0, 0), (-1, -1), 1.0, C_AMBER),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+            ]
+        )
+    )
+    story.append(box_tbl)
+
+    if data.get("note"):
+        story.append(Spacer(1, 3.5 * mm))
+        story.append(_pr(f"<font size='8.5' color='#475569'><i>Details / Note: {escape(str(data['note']))}</i></font>", st["normal"]))
+
+    story.append(Spacer(1, 8 * mm))
+    gen_str = f"Generated {now_ist().strftime('%d/%m/%Y %I:%M %p')} IST"
+    if data.get("paid_by"):
+        gen_str += f"  |  Authorized by: {data['paid_by']}"
+    sig_flow = _rl_image(sig_bytes, 30 * mm, 9 * mm) or Spacer(30 * mm, 9 * mm)
+    right_sig = Table([[sig_flow], [_p("Authorized Signature", st["right"])]], colWidths=[avail_w * 0.38])
+    right_sig.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "RIGHT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+
+    foot_tbl2 = Table([[_p(gen_str, st["muted"]), right_sig]], colWidths=[avail_w * 0.62, avail_w * 0.38])
+    foot_tbl2.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+    story.append(foot_tbl2)
+
+    doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
+    return buf.getvalue()
+
+
+async def render_expense_statement_pdf(
+    *,
+    ledger: dict,
+    start: str,
+    end: str,
+    branch_name: str,
+    org: Optional[dict] = None,
+) -> bytes:
+    """Render Date-wise & Category-wise Operating + Duty Expense Statement PDF."""
+    if org is None:
+        org = await get_org_context()
+    st = _styles()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=portrait(A4),
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=22 * mm,
+        bottomMargin=14 * mm,
+        title=f"Expense Statement {start} to {end}",
+    )
+    avail_w = A4[0] - doc.leftMargin - doc.rightMargin
+
+    def _on_page(canvas, d):
+        _draw_banner_canvas(
+            canvas,
+            d,
+            org_name=org["org_name"],
+            subtitle="Date-wise Operating, Office, Fuel, Travel & Staff Expense Statement",
+            right_title="EXPENSE STATEMENT",
+            right_sub=f"{start} to {end}",
+            banner_color=C_AMBER,
+        )
+
+    s = ledger.get("summary") or {}
+    story: List[Any] = [
+        _p(
+            f"Period: {start} to {end}   |   Branch: {branch_name}   |   "
+            f"Vouchers: {s.get('count', 0)}   |   Generated: {now_ist().strftime('%d/%m/%Y %I:%M %p')} IST",
+            st["muted"],
+        ),
+        Spacer(1, 3 * mm),
+    ]
+
+    kpi_rows = [
+        [_p("Operating Expenses", st["th_c"]), _p("Assignment Duty Exp.", st["th_c"]), _p("Combined Total Expenses", st["th_c"])],
+        [
+            _p(format_inr(s.get("operating_total", 0)), st["center_bold"]),
+            _p(format_inr(s.get("duty_expense_total", 0)), st["center_bold"]),
+            _p(format_inr(s.get("combined_total", 0)), st["center_bold"]),
+        ],
+    ]
+    kt = Table(kpi_rows, colWidths=[avail_w / 3.0] * 3)
+    kt.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_AMBER), ("GRID", (0, 0), (-1, -1), 0.4, C_BORDER), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+    story.extend([kt, Spacer(1, 4 * mm)])
+
+    by_cat = s.get("by_category") or {}
+    if by_cat:
+        crows = [[_p("Expense Category", st["th"]), _p("Total Amount", st["th_r"])]] + [
+            [_p(str(k).replace("_", " ").title(), st["normal"]), _p(format_inr(v), st["right_bold"])]
+            for k, v in by_cat.items()
+        ]
+        ct = Table(crows, colWidths=[avail_w * 0.65, avail_w * 0.35])
+        ct.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_SLATE), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, C_LIGHT_BG]), ("GRID", (0, 0), (-1, -1), 0.4, C_BORDER), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        story.extend([ct, Spacer(1, 4 * mm)])
+
+    items = ledger.get("items") or []
+    erows: List[List[Any]] = [
+        [_p(h, st["th"]) for h in ("Date", "Voucher", "Category", "Staff / Branch", "Mode / Note")] + [_p("Amount", st["th_r"])]
+    ]
+    for it in items:
+        staff_b = " · ".join(x for x in (it.get("employee_name"), it.get("location_name")) if x)
+        mode_n = str(it.get("mode") or "cash").replace("_", " ").upper()
+        if it.get("note"):
+            mode_n += f"\n{it['note']}"
+        erows.append([
+            _p(format_slash_date(it.get("date")), st["small"]),
+            _p(str(it.get("voucher_no") or "EXP"), st["bold_sm"]),
+            _p(str(it.get("category") or "").replace("_", " ").title(), st["small"]),
+            _p(staff_b or "—", st["small"]),
+            _p(mode_n, st["small"]),
+            _p(format_inr(it.get("amount", 0)), st["right_bold"]),
+        ])
+    if not items:
+        erows.append([_p("No operating expenses recorded in this period.", st["muted"]), _p("", st["small"]), _p("", st["small"]), _p("", st["small"]), _p("", st["small"]), _p("", st["small"])])
+
+    et = Table(
+        erows,
+        colWidths=[avail_w * 0.13, avail_w * 0.12, avail_w * 0.18, avail_w * 0.20, avail_w * 0.23, avail_w * 0.14],
+        repeatRows=1,
+    )
+    et.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_PRIMARY), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, C_LIGHT_BG]), ("GRID", (0, 0), (-1, -1), 0.35, C_BORDER), ("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+    story.append(et)
 
     doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
     return buf.getvalue()
@@ -1608,6 +2036,7 @@ async def render_duty_report_pdf(
     start: str,
     end: str,
     branch_name: str,
+    operating_expenses_items: Optional[Sequence[dict]] = None,
     org: Optional[dict] = None,
 ) -> bytes:
     if org is None:
@@ -1644,21 +2073,25 @@ async def render_duty_report_pdf(
     ]
 
     if summary:
-        kpi_headers = ["Total Duties", "Client Billed", "Staff Payout", "Other Expenses", "Net Profit", "Margin %", "Prepaid", "Postpaid Coll.", "Postpaid Pend."]
+        kpi_headers = [
+            "Duties", "Client Billed", "Staff Payout", "Duty Exp.", "Office/Other Exp.",
+            "Total Exp.", "Net Profit", "Margin %", "Prepaid", "Postpaid Pend.",
+        ]
         kpi_vals = [
             str(summary.get("total_duties", 0)),
             format_inr(summary.get("total_billed", 0)),
             format_inr(summary.get("total_staff_payout", 0)),
+            format_inr(summary.get("duty_expenses", 0)),
+            format_inr(summary.get("operating_expenses", 0)),
             format_inr(summary.get("total_expenses", 0)),
             format_inr(summary.get("total_profit", 0)),
             f"{summary.get('overall_margin_pct', 0)}%",
             format_inr(summary.get("prepaid_total", 0)),
-            format_inr(summary.get("postpaid_collected", 0)),
             format_inr(summary.get("postpaid_pending", 0)),
         ]
         kt = Table(
             [[_p(h, st["th_c"]) for h in kpi_headers], [_p(v, st["center_bold"]) for v in kpi_vals]],
-            colWidths=[avail_w / 9.0] * 9,
+            colWidths=[avail_w / 10.0] * 10,
         )
         kt.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_PRIMARY), ("GRID", (0, 0), (-1, -1), 0.4, C_BORDER), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
         story.extend([kt, Spacer(1, 3 * mm)])
@@ -1695,7 +2128,7 @@ async def render_duty_report_pdf(
                 _p("—", st["small"]),
                 _p(format_inr(summary.get("total_billed", 0)), ParagraphStyle("t1", parent=st["bold_sm"], alignment=TA_RIGHT)),
                 _p(format_inr(summary.get("total_staff_payout", 0)), ParagraphStyle("t2", parent=st["bold_sm"], alignment=TA_RIGHT)),
-                _p(format_inr(summary.get("total_expenses", 0)), ParagraphStyle("t3", parent=st["bold_sm"], alignment=TA_RIGHT)),
+                _p(f"Duty: {format_inr(summary.get('duty_expenses', 0))}\nOffice: {format_inr(summary.get('operating_expenses', 0))}\nAll: {format_inr(summary.get('total_expenses', 0))}", ParagraphStyle("t3", parent=st["bold_sm"], alignment=TA_RIGHT)),
                 _p(f"{format_inr(summary.get('total_profit', 0))}\n({summary.get('overall_margin_pct', 0)}%)", ParagraphStyle("t4", parent=st["bold_sm"], alignment=TA_RIGHT)),
                 _p(f"Prepaid: {format_inr(summary.get('prepaid_total', 0))}\nPending: {format_inr(summary.get('postpaid_pending', 0))}", st["small"]),
                 _p("—", st["center"]),
@@ -1716,6 +2149,26 @@ async def render_duty_report_pdf(
     t.setStyle(TableStyle(t_style))
     story.append(t)
 
+    op_items = list(operating_expenses_items or [])
+    if op_items:
+        story.append(Spacer(1, 4 * mm))
+        story.append(_p("Operating, Office, Travel & Staff Expenses in Period", st["bold"]))
+        story.append(Spacer(1, 1.5 * mm))
+        op_rows = [[_p(h, st["th"]) for h in ("Date", "Voucher", "Category", "Staff / Branch", "Note")] + [_p("Amount", st["th_r"])]]
+        for ex in op_items:
+            sb = " · ".join(x for x in (ex.get("employee_name"), ex.get("location_name")) if x)
+            op_rows.append([
+                _p(format_slash_date(ex.get("date")), st["small"]),
+                _p(str(ex.get("voucher_no") or "EXP"), st["bold_sm"]),
+                _p(str(ex.get("category") or "").replace("_", " ").title(), st["small"]),
+                _p(sb or "—", st["small"]),
+                _p(str(ex.get("note") or "—"), st["small"]),
+                _p(format_inr(ex.get("amount", 0)), st["right_bold"]),
+            ])
+        op_t = Table(op_rows, colWidths=[avail_w * 0.12, avail_w * 0.12, avail_w * 0.18, avail_w * 0.22, avail_w * 0.24, avail_w * 0.12], repeatRows=1)
+        op_t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_AMBER), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, C_LIGHT_BG]), ("GRID", (0, 0), (-1, -1), 0.35, C_BORDER), ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+        story.append(op_t)
+
     doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
     return buf.getvalue()
 
@@ -1727,6 +2180,7 @@ async def render_duty_report_excel(
     start: str,
     end: str,
     branch_name: str,
+    operating_expenses_items: Optional[Sequence[dict]] = None,
     org: Optional[dict] = None,
 ) -> bytes:
     if org is None:
@@ -1802,7 +2256,9 @@ async def render_duty_report_excel(
                 ["Total Duty Engagements", summary.get("total_duties", 0)],
                 ["Total Client Billing (Revenue)", summary.get("total_billed", 0)],
                 ["Total Nurse / Staff Payout", summary.get("total_staff_payout", 0)],
-                ["Total Engagement Expenses", summary.get("total_expenses", 0)],
+                ["Per-Duty Expenses", summary.get("duty_expenses", 0)],
+                ["Operating / Office / Travel Expenses", summary.get("operating_expenses", 0)],
+                ["Combined Total Expenses", summary.get("total_expenses", 0)],
                 ["Net Company Profit", summary.get("total_profit", 0)],
                 ["Overall Profit Margin (%)", f"{summary.get('overall_margin_pct', 0)}%"],
                 [],
@@ -1819,6 +2275,23 @@ async def render_duty_report_excel(
     ws2.column_dimensions["A"].width = 42
     ws2.column_dimensions["B"].width = 24
     ws2["A1"].font = Font(bold=True, size=12)
+
+    op_items = list(operating_expenses_items or [])
+    if op_items:
+        ws3 = wb.create_sheet("Operating Expenses")
+        ws3.append(["Date", "Voucher No", "Category", "Staff", "Branch", "Note", "Amount (INR)"])
+        for ex in op_items:
+            ws3.append([
+                ex.get("date") or "",
+                ex.get("voucher_no") or "",
+                str(ex.get("category") or "").replace("_", " ").title(),
+                ex.get("employee_name") or "",
+                ex.get("location_name") or "",
+                ex.get("note") or "",
+                ex.get("amount") or 0,
+            ])
+        for i, w in enumerate([14, 14, 22, 22, 18, 34, 16], start=1):
+            ws3.column_dimensions[get_column_letter(i)].width = w
 
     out = io.BytesIO()
     wb.save(out)

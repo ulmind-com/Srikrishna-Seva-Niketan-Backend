@@ -18,6 +18,10 @@ class ExpenseCreate(BaseModel):
     category: str = Field(..., min_length=1, max_length=60)
     amount: int = Field(..., ge=0)
     date: Optional[dt.date] = None
+    mode: PaymentMode = PaymentMode.CASH
+    transaction_id: Optional[str] = Field(None, max_length=120)
+    employee_id: Optional[str] = None
+    paid_by: Optional[str] = Field(None, max_length=120)
     location_id: Optional[str] = None
     note: Optional[str] = Field(None, max_length=2000)
 
@@ -26,14 +30,24 @@ class ExpenseUpdate(BaseModel):
     category: Optional[str] = Field(None, min_length=1, max_length=60)
     amount: Optional[int] = Field(None, ge=0)
     date: Optional[dt.date] = None
+    mode: Optional[PaymentMode] = None
+    transaction_id: Optional[str] = Field(None, max_length=120)
+    employee_id: Optional[str] = None
+    paid_by: Optional[str] = Field(None, max_length=120)
     location_id: Optional[str] = None
     note: Optional[str] = Field(None, max_length=2000)
 
 
 class ExpenseResponse(IdTimestampSchema):
+    voucher_no: Optional[str] = None
     category: str
     amount: int
     date: dt.date
+    mode: PaymentMode = PaymentMode.CASH
+    transaction_id: Optional[str] = None
+    employee_id: Optional[str] = None
+    employee_name: Optional[str] = None
+    paid_by: Optional[str] = None
     location_id: str
     note: Optional[str] = None
 

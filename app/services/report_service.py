@@ -496,14 +496,48 @@ async def duty_report(
             "location_name": loc_map.get(a.location_id, "Branch"),
         })
 
+    # Also include standalone operating / office / travel / food expenses in [start, end]
+    # so Reports Duty & Payment Details reflects true Expenses and true Net Profit.
+    exp_match = _merge(scope, {"date": date_rng} if date_rng else None)
+    exp_docs = await Expense.find(exp_match).sort("-date").to_list()
+    operating_expenses = 0
+    operating_expenses_by_category: Dict[str, int] = {}
+    operating_expenses_items: List[Dict[str, Any]] = []
+    for ex in exp_docs:
+        operating_expenses += ex.amount
+        cat_key = (ex.category or "misc").strip()
+        operating_expenses_by_category[cat_key] = operating_expenses_by_category.get(cat_key, 0) + ex.amount
+        operating_expenses_items.append(
+            {
+                "id": str(ex.id),
+                "voucher_no": getattr(ex, "voucher_no", None),
+                "category": cat_key,
+                "amount": ex.amount,
+                "date": _iso_date(ex.date),
+                "employee_name": getattr(ex, "employee_name", None),
+                "note": ex.note,
+                "location_id": ex.location_id,
+                "location_name": loc_map.get(ex.location_id, "Branch"),
+            }
+        )
+
+    duty_expenses = total_expenses
+    combined_expenses = duty_expenses + operating_expenses
+    net_profit = total_billed - total_staff_payout - combined_expenses
+
     return {
         "summary": {
             "total_duties": len(items),
             "total_billed": total_billed,
             "total_staff_payout": total_staff_payout,
-            "total_expenses": total_expenses,
-            "total_profit": total_profit,
-            "overall_margin_pct": round(total_profit / total_billed * 100) if total_billed > 0 else 0,
+            "duty_expenses": duty_expenses,
+            "operating_expenses": operating_expenses,
+            "operating_expenses_count": len(operating_expenses_items),
+            "operating_expenses_by_category": operating_expenses_by_category,
+            "total_expenses": combined_expenses,
+            "gross_duty_profit": total_profit,
+            "total_profit": net_profit,
+            "overall_margin_pct": round(net_profit / total_billed * 100) if total_billed > 0 else 0,
             "prepaid_count": prepaid_count,
             "prepaid_total": prepaid_total,
             "postpaid_count": postpaid_count,
@@ -511,5 +545,6 @@ async def duty_report(
             "postpaid_collected": postpaid_collected,
             "postpaid_pending": postpaid_pending,
         },
+        "operating_expenses_items": operating_expenses_items,
         "items": items,
     }

@@ -665,6 +665,161 @@ async def compute_staff_statement(
     }
 
 
+async def compute_expense_ledger(
+    scope: Dict[str, Any],
+    start: Optional[dt.date] = None,
+    end: Optional[dt.date] = None,
+    category: Optional[str] = None,
+    employee_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    search: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Unified expense ledger combining firm operating/staff expenses + per-assignment expenses.
+
+    Returns exact date-wise breakdown (1st, 2nd, 3rd...) & category summary for Reports & Expenses UI.
+    """
+    date_rng = _date_bounds(start, end)
+    exp_q: Dict[str, Any] = {**(scope or {})}
+    if date_rng:
+        exp_q["date"] = date_rng
+    if category and category != "all":
+        exp_q["category"] = category
+    if employee_id and employee_id != "all":
+        exp_q["employee_id"] = employee_id
+    if mode and mode != "all":
+        exp_q["mode"] = mode
+
+    exp_docs = await Expense.find(exp_q).sort("-date", "-created_at").to_list()
+    loc_map = {str(l.id): l.name for l in await Location.find({}).to_list()}
+
+    q = (search or "").strip().lower()
+    items: List[Dict[str, Any]] = []
+    by_category: Dict[str, int] = {}
+    daily_map: Dict[str, Dict[str, Any]] = {}
+
+    for ex in exp_docs:
+        cat_lbl = (ex.category or "misc").strip()
+        vno = getattr(ex, "voucher_no", None) or f"EXP-{str(ex.id)[-5:].upper()}"
+        emp_name = getattr(ex, "employee_name", None)
+        if q:
+            hay = " ".join(
+                str(x or "").lower()
+                for x in (vno, cat_lbl, emp_name, ex.note, getattr(ex, "transaction_id", None))
+            )
+            if q not in hay:
+                continue
+
+        d_iso = _iso_date(ex.date) or ""
+        mode_val = str(getattr(getattr(ex, "mode", None), "value", getattr(ex, "mode", "cash")) or "cash")
+        row = {
+            "id": str(ex.id),
+            "voucher_no": vno,
+            "category": cat_lbl,
+            "amount": ex.amount,
+            "date": d_iso,
+            "mode": mode_val,
+            "transaction_id": getattr(ex, "transaction_id", None),
+            "employee_id": getattr(ex, "employee_id", None),
+            "employee_name": emp_name,
+            "paid_by": getattr(ex, "paid_by", None),
+            "location_id": ex.location_id,
+            "location_name": loc_map.get(ex.location_id, "Branch"),
+            "note": ex.note,
+            "created_at": ex.created_at.isoformat() if ex.created_at else None,
+        }
+        items.append(row)
+        cat_key = cat_lbl.lower()
+        by_category[cat_key] = by_category.get(cat_key, 0) + ex.amount
+        day_entry = daily_map.get(d_iso)
+        if day_entry is None:
+            day_entry = {"date": d_iso, "operating_amount": 0, "duty_amount": 0, "total_amount": 0, "count": 0, "items": []}
+            daily_map[d_iso] = day_entry
+        day_entry["operating_amount"] += ex.amount
+        day_entry["total_amount"] += ex.amount
+        day_entry["count"] += 1
+        day_entry["items"].append(
+            {
+                "id": row["id"],
+                "voucher_no": vno,
+                "category": cat_lbl,
+                "employee_name": emp_name,
+                "amount": ex.amount,
+                "note": ex.note,
+                "source": "operating",
+            }
+        )
+
+    # Also collect per-assignment duty expenses in the same range (when not filtering to a specific operating mode)
+    duty_expenses: List[Dict[str, Any]] = []
+    duty_expense_total = 0
+    if not category or category in ("all", "engagement expense"):
+        asg_q: Dict[str, Any] = {
+            **(scope or {}),
+            "status": {"$ne": AssignmentStatus.CANCELLED.value},
+        }
+        if date_rng:
+            asg_q["start_date"] = date_rng
+        if employee_id and employee_id != "all":
+            asg_q["employee_id"] = employee_id
+        today = today_ist()
+        for a in await Assignment.find(asg_q).sort("-start_date").to_list():
+            _, _, _, exp_amt, is_ended = compute_assignment_financials(a, today)
+            if not is_ended or exp_amt <= 0:
+                continue
+            if q and q not in f"{a.customer_name} {a.employee_name}".lower():
+                continue
+            d_iso = _iso_date(a.start_date) or ""
+            duty_expense_total += exp_amt
+            duty_expenses.append(
+                {
+                    "assignment_id": str(a.id),
+                    "date": d_iso,
+                    "customer_name": a.customer_name,
+                    "employee_name": a.employee_name,
+                    "location_name": loc_map.get(a.location_id, "Branch"),
+                    "amount": exp_amt,
+                }
+            )
+            day_entry = daily_map.get(d_iso)
+            if day_entry is None:
+                day_entry = {"date": d_iso, "operating_amount": 0, "duty_amount": 0, "total_amount": 0, "count": 0, "items": []}
+                daily_map[d_iso] = day_entry
+            day_entry["duty_amount"] += exp_amt
+            day_entry["total_amount"] += exp_amt
+            day_entry["count"] += 1
+            day_entry["items"].append(
+                {
+                    "id": str(a.id),
+                    "voucher_no": "DUTY",
+                    "category": f"Duty Exp ({a.customer_name})",
+                    "employee_name": a.employee_name,
+                    "amount": exp_amt,
+                    "note": "Per-assignment expense",
+                    "source": "assignment",
+                }
+            )
+
+    operating_total = sum(r["amount"] for r in items)
+    daily_breakdown = sorted(daily_map.values(), key=lambda d: d["date"], reverse=True)
+    sorted_cats = dict(sorted(by_category.items(), key=lambda kv: kv[1], reverse=True))
+    if duty_expense_total > 0:
+        sorted_cats["engagement expense"] = duty_expense_total
+
+    return {
+        "summary": {
+            "operating_total": operating_total,
+            "duty_expense_total": duty_expense_total,
+            "combined_total": operating_total + duty_expense_total,
+            "count": len(items),
+            "duty_count": len(duty_expenses),
+            "by_category": sorted_cats,
+        },
+        "daily_breakdown": daily_breakdown,
+        "items": items,
+        "duty_expenses": duty_expenses,
+    }
+
+
 async def get_payment_history(
     scope: Dict[str, Any],
     start: Optional[dt.date] = None,
@@ -733,25 +888,32 @@ async def get_payment_history(
             )
 
     if direction in ("all", "outgoing", "expense"):
-        if not mode or mode == "all":
-            for ex in await Expense.find(base_filter).to_list():
-                transactions.append(
-                    {
-                        "id": str(ex.id),
-                        "kind": "expense",
-                        "direction": "outgoing",
-                        "ref_no": f"EXP-{ex.category[:4].upper()}",
-                        "party_id": None,
-                        "party_name": ex.category.replace("_", " ").title(),
-                        "amount": ex.amount,
-                        "date": _iso_date(ex.date),
-                        "mode": "cash",
-                        "transaction_id": None,
-                        "note": ex.note,
-                        "location_id": ex.location_id,
-                        "created_at": ex.created_at.isoformat() if ex.created_at else None,
-                    }
-                )
+        exp_q = dict(base_filter)
+        if mode and mode != "all":
+            exp_q["mode"] = mode
+        for ex in await Expense.find(exp_q).to_list():
+            ex_mode = getattr(ex, "mode", None)
+            mode_str = str(getattr(ex_mode, "value", ex_mode or "cash"))
+            emp_name = getattr(ex, "employee_name", None)
+            cat_title = ex.category.replace("_", " ").title()
+            party_label = f"{cat_title} ({emp_name})" if emp_name else cat_title
+            transactions.append(
+                {
+                    "id": str(ex.id),
+                    "kind": "expense",
+                    "direction": "outgoing",
+                    "ref_no": getattr(ex, "voucher_no", None) or f"EXP-{ex.category[:4].upper()}",
+                    "party_id": getattr(ex, "employee_id", None),
+                    "party_name": party_label,
+                    "amount": ex.amount,
+                    "date": _iso_date(ex.date),
+                    "mode": mode_str,
+                    "transaction_id": getattr(ex, "transaction_id", None),
+                    "note": ex.note,
+                    "location_id": ex.location_id,
+                    "created_at": ex.created_at.isoformat() if ex.created_at else None,
+                }
+            )
 
     if search:
         q = search.strip().lower()

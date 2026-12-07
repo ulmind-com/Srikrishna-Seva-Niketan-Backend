@@ -169,6 +169,7 @@ async def report_duties_pdf(
         start=s_str,
         end=e_str,
         branch_name=b_name,
+        operating_expenses_items=data.get("operating_expenses_items"),
     )
     disp = "inline" if inline else "attachment"
     fname = f"detailed_duty_report_{s_str}_to_{e_str}.pdf"
@@ -201,6 +202,7 @@ async def report_duties_excel(
         start=s_str,
         end=e_str,
         branch_name=b_name,
+        operating_expenses_items=data.get("operating_expenses_items"),
     )
     fname = f"detailed_duty_report_{s_str}_to_{e_str}.xlsx"
     return Response(

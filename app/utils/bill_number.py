@@ -138,12 +138,14 @@ async def sync_all_counters(db) -> None:
     asg_max = await _max_int_bill_no(db, "assignments")
     rcp_max = await _max_prefixed_seq(db, "payments", "receipt_no", "RCP-")
     pay_max = await _max_prefixed_seq(db, "staff_payments", "voucher_no", "PAY-")
+    exp_max = await _max_prefixed_seq(db, "expenses", "voucher_no", "EXP-")
 
     for counter_id, target_seq in (
         ("monthly_bill_seq_v2", monthly_max),
         ("assignment_bill_seq_v2", asg_max),
         ("payment_receipt_seq", rcp_max),
         ("staff_payment_seq", pay_max),
+        ("expense_voucher_seq", exp_max),
     ):
         await db["counters"].update_one(
             {"_id": counter_id},
@@ -230,3 +232,26 @@ async def next_staff_voucher_no(db) -> str:
             return_document=ReturnDocument.AFTER,
         )
         return f"PAY-{int(res['seq']):03d}"
+
+
+async def next_expense_voucher_no(db) -> str:
+    """Allocate sequential expense voucher number ('EXP-001', 'EXP-002', ...)."""
+    async with _get_lock("expense_voucher_seq"):
+        live_max = await _max_prefixed_seq(db, "expenses", "voucher_no", "EXP-")
+        await db["counters"].update_one(
+            {"_id": "expense_voucher_seq"},
+            {"$setOnInsert": {"seq": live_max}},
+            upsert=True,
+        )
+        if live_max > 0:
+            await db["counters"].update_one(
+                {"_id": "expense_voucher_seq", "seq": {"$lt": live_max}},
+                {"$set": {"seq": live_max}},
+            )
+        res = await db["counters"].find_one_and_update(
+            {"_id": "expense_voucher_seq"},
+            {"$inc": {"seq": 1}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return f"EXP-{int(res['seq']):03d}"

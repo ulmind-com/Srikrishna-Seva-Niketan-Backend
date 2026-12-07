@@ -15,11 +15,17 @@ from app.utils.ist_time import today_ist
 
 
 class Expense(TimestampedDocument):
-    """A firm operating expense (used for the profit & loss report)."""
+    """A firm or staff-related operating expense (feeds P&L, Reports & Payments History)."""
 
-    category: str  # e.g. salary, rent, transport, marketing, misc
+    voucher_no: Optional[str] = None  # sequential EXP-001, EXP-002...
+    category: str  # e.g. office rent, fuel, electricity, bus fare, food, personal, misc
     amount: int = Field(ge=0)
     date: dt.date = Field(default_factory=today_ist)
+    mode: PaymentMode = PaymentMode.CASH
+    transaction_id: Optional[str] = None
+    employee_id: Optional[str] = None  # optional link when expense is for a staff member
+    employee_name: Optional[str] = None
+    paid_by: Optional[str] = None
     location_id: Indexed(str)  # type: ignore[valid-type]
     note: Optional[str] = None
 
@@ -28,6 +34,8 @@ class Expense(TimestampedDocument):
         indexes = [
             [("location_id", pymongo.ASCENDING)],
             [("category", pymongo.ASCENDING)],
+            [("employee_id", pymongo.ASCENDING)],
+            [("location_id", pymongo.ASCENDING), ("date", pymongo.DESCENDING)],
             [("date", pymongo.DESCENDING)],
         ]
 
