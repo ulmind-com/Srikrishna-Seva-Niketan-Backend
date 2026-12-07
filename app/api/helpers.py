@@ -81,14 +81,20 @@ def sync_identity_documents(data: dict, *, sync_kyc: bool = False) -> dict:
     data["documents"] = cleaned
     if cleaned:
         first = cleaned[0]
-        data.setdefault("id_proof_type", first["doc_type"])
-        data["id_proof_type"] = first["doc_type"]
-        data["id_proof_number"] = first["doc_number"]
-        data["id_proof"] = first["file"]
+        if not data.get("id_proof_type"):
+            data["id_proof_type"] = first["doc_type"]
+        if not data.get("id_proof_number"):
+            data["id_proof_number"] = first["doc_number"]
+        if not data.get("id_proof"):
+            data["id_proof"] = first["file"]
     else:
-        data["id_proof_type"] = None
-        data["id_proof_number"] = None
-        data["id_proof"] = None
+        # Preserve explicitly entered ID proof type / number when no file documents were uploaded.
+        if "id_proof_type" not in data:
+            data["id_proof_type"] = None
+        if "id_proof_number" not in data:
+            data["id_proof_number"] = None
+        if "id_proof" not in data:
+            data["id_proof"] = None
 
     if sync_kyc:
         voter = next((d for d in cleaned if "voter" in d["doc_type"].lower()), None)

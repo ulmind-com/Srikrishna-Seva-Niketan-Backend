@@ -120,10 +120,6 @@ _ALPHABET = string.ascii_uppercase + string.digits
 REQUIRED_FOR_SUBMIT = (
     "phone",
     "address",
-    "experience",
-    "work_history",
-    "id_proof_type",
-    "id_proof_number",
 )
 
 
@@ -208,6 +204,14 @@ async def list_branches() -> dict:
         for b in branches
     ]
     return success_response(data=data)
+
+
+@router.get("/options", summary="Public staff onboarding dropdown options")
+async def list_staff_portal_options() -> dict:
+    """Serve categories, genders, and ID proof types dynamically from backend."""
+    from app.api.v1.employees.router import get_employee_form_options
+
+    return success_response(data=get_employee_form_options())
 
 
 # ---------------------------------------------------------------------------
@@ -766,6 +770,14 @@ async def my_attendance(
         d.pop("amount", None)
         d.pop("pay_rate", None)
     return success_response(data=data)
+
+
+@router.get("/options", summary="Public staff onboarding dropdown options")
+async def list_staff_portal_options() -> dict:
+    """Serve categories, genders, and ID proof types dynamically from backend."""
+    from app.api.v1.employees.router import get_employee_form_options
+
+    return success_response(data=get_employee_form_options())
 
 
 # ---- Notifications (the staff member's own live feed) ----

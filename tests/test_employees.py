@@ -156,3 +156,93 @@ async def test_staff_create_with_empty_strings(client, auth_headers):
     assert data["rating"] == 4.5
     assert data["price_7_days"] is None
     assert data["order"] == 0
+
+
+@pytest.mark.asyncio
+async def test_employee_optional_profile_fields_and_backend_options(client, auth_headers):
+    """Backend serves employee options dynamically and persists optional profile fields."""
+    loc = await Location.find_one({})
+    assert loc is not None
+
+    opt_resp = await client.get("/api/v1/employees/options", headers=auth_headers)
+    assert opt_resp.status_code == 200, opt_resp.text
+    opts = opt_resp.json()["data"]
+    assert any(c["value"] == "nurse" for c in opts["categories"])
+    assert any(g["value"] == "female" for g in opts["genders"])
+    assert any(d["value"] == "Aadhaar" for d in opts["id_proof_types"])
+    assert any(s["value"] == "available" for s in opts["statuses"])
+
+    portal_opt_resp = await client.get("/api/v1/staff-portal/options")
+    assert portal_opt_resp.status_code == 200
+    assert portal_opt_resp.json()["data"] == opts
+
+    # 1. All 7 requested fields filled cleanly (no documents uploaded) -> preserved!
+    create_payload = {
+        "name": "Susmita Das",
+        "phone": "9876540001",
+        "alt_phone": "9876540002",
+        "email": "susmita.das@example.com",
+        "dob": "1994-05-14",
+        "location_id": str(loc.id),
+        "category": "nurse",
+        "previous_employer": "Apollo Gleneagles",
+        "work_history": "ICU & post-operative elderly patient care",
+        "id_proof_type": "Aadhaar",
+        "id_proof_number": "1234 5678 9012",
+        "documents": [],
+    }
+    res1 = await client.post("/api/v1/employees", json=create_payload, headers=auth_headers)
+    assert res1.status_code == 201, res1.text
+    emp1 = res1.json()["data"]
+    assert emp1["dob"] == "1994-05-14"
+    assert emp1["alt_phone"] == "9876540002"
+    assert emp1["email"] == "susmita.das@example.com"
+    assert emp1["previous_employer"] == "Apollo Gleneagles"
+    assert emp1["work_history"] == "ICU & post-operative elderly patient care"
+    assert emp1["id_proof_type"] == "Aadhaar"
+    assert emp1["id_proof_number"] == "1234 5678 9012"
+
+    # Update optional fields cleanly
+    upd = await client.put(
+        f"/api/v1/employees/{emp1['id']}",
+        json={
+            "previous_employer": "AMRI Hospital",
+            "work_history": "24h home bedside nursing",
+            "dob": "1994-05-15",
+            "id_proof_type": "PAN",
+            "id_proof_number": "ABCDE1234F",
+            "documents": [],
+        },
+        headers=auth_headers,
+    )
+    assert upd.status_code == 200, upd.text
+    upd_data = upd.json()["data"]
+    assert upd_data["previous_employer"] == "AMRI Hospital"
+    assert upd_data["work_history"] == "24h home bedside nursing"
+    assert upd_data["dob"] == "1994-05-15"
+    assert upd_data["id_proof_type"] == "PAN"
+    assert upd_data["id_proof_number"] == "ABCDE1234F"
+
+    # 2. All optional fields submitted as empty strings -> still succeeds (none mandatory)
+    empty_payload = {
+        "name": "Minimal Staff",
+        "phone": "9876540003",
+        "alt_phone": "",
+        "email": "",
+        "dob": "",
+        "location_id": str(loc.id),
+        "category": "aaya",
+        "previous_employer": "",
+        "work_history": "",
+        "id_proof_type": "",
+        "id_proof_number": "",
+        "documents": [],
+    }
+    res2 = await client.post("/api/v1/employees", json=empty_payload, headers=auth_headers)
+    assert res2.status_code == 201, res2.text
+    emp2 = res2.json()["data"]
+    assert emp2["dob"] is None
+    assert emp2["previous_employer"] is None
+    assert emp2["work_history"] is None
+    assert emp2["id_proof_type"] is None
+    assert emp2["id_proof_number"] is None

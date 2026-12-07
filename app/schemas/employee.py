@@ -41,6 +41,10 @@ class EmployeeCreate(BaseModel):
     rating: float = Field(5.0, ge=1.0, le=5.0)
     daily_rate: Optional[int] = Field(None, ge=0)
     join_date: Optional[dt.date] = None
+    dob: Optional[dt.date] = None
+    designation: Optional[str] = Field(None, max_length=80)
+    previous_employer: Optional[str] = Field(None, max_length=160)
+    work_history: Optional[str] = Field(None, max_length=2000)
     notes: Optional[str] = Field(None, max_length=2000)
     is_active: bool = True
     email: Optional[EmailStr] = None
@@ -58,6 +62,7 @@ class EmployeeCreate(BaseModel):
         "address",
         "city",
         "pincode",
+        "other_category",
         "experience",
         "id_proof_type",
         "id_proof_number",
@@ -66,6 +71,9 @@ class EmployeeCreate(BaseModel):
         "bank_account_number",
         "bank_ifsc",
         "location_id",
+        "designation",
+        "previous_employer",
+        "work_history",
         "notes",
         mode="before",
     )
@@ -84,7 +92,7 @@ class EmployeeCreate(BaseModel):
             return v if v else None
         return v
 
-    @field_validator("join_date", mode="before")
+    @field_validator("join_date", "dob", mode="before")
     @classmethod
     def clean_join_date(cls, v: Any) -> Any:
         if isinstance(v, str):
@@ -144,6 +152,10 @@ class EmployeeUpdate(BaseModel):
     rating: Optional[float] = Field(None, ge=1.0, le=5.0)
     daily_rate: Optional[int] = Field(None, ge=0)
     join_date: Optional[dt.date] = None
+    dob: Optional[dt.date] = None
+    designation: Optional[str] = Field(None, max_length=80)
+    previous_employer: Optional[str] = Field(None, max_length=160)
+    work_history: Optional[str] = Field(None, max_length=2000)
     notes: Optional[str] = Field(None, max_length=2000)
     is_active: Optional[bool] = None
     email: Optional[EmailStr] = None
@@ -161,6 +173,7 @@ class EmployeeUpdate(BaseModel):
         "address",
         "city",
         "pincode",
+        "other_category",
         "experience",
         "id_proof_type",
         "id_proof_number",
@@ -169,6 +182,9 @@ class EmployeeUpdate(BaseModel):
         "bank_account_number",
         "bank_ifsc",
         "location_id",
+        "designation",
+        "previous_employer",
+        "work_history",
         "notes",
         mode="before",
     )
@@ -187,7 +203,7 @@ class EmployeeUpdate(BaseModel):
             return v if v else None
         return v
 
-    @field_validator("join_date", mode="before")
+    @field_validator("join_date", "dob", mode="before")
     @classmethod
     def clean_join_date(cls, v: Any) -> Any:
         if isinstance(v, str):

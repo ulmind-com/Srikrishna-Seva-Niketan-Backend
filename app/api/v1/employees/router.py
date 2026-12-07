@@ -18,9 +18,47 @@ from app.core.permissions import ALL
 from app.dependencies.auth import ActorContext, _resolve_permissions, require_permission, require_superuser
 from app.dependencies.scoping import ensure_can_access, resolve_create_location
 from app.models.employee import Employee
-from app.models.enums import StaffVerificationStatus
+from app.models.enums import EmployeeStatus, Gender, StaffVerificationStatus
 from app.models.finance import Payment
 from app.models.location import Location
+
+
+def get_employee_form_options() -> dict:
+    """Canonical backend source of truth for staff registration & onboarding options."""
+    return {
+        "categories": [
+            {"label": "Nurse", "value": "nurse"},
+            {"label": "Aaya", "value": "aaya"},
+            {"label": "Attendant", "value": "attendant"},
+            {"label": "Physio", "value": "physio"},
+            {"label": "Japa", "value": "japa"},
+            {"label": "Nanny", "value": "nanny"},
+            {"label": "Other", "value": "other"},
+        ],
+        "genders": [
+            {"label": g.value.replace("_", " ").title(), "value": g.value}
+            for g in Gender
+        ],
+        "statuses": [
+            {"label": s.value.replace("_", " ").title(), "value": s.value}
+            for s in EmployeeStatus
+        ],
+        "id_proof_types": [
+            {"label": "Aadhaar Card", "value": "Aadhaar", "hint": "e.g. 1234 5678 9012"},
+            {"label": "Voter ID Card", "value": "Voter ID", "hint": "e.g. ABC 1234567"},
+            {"label": "PAN Card", "value": "PAN", "hint": "e.g. ABCDE 1234 F"},
+            {"label": "Driving Licence", "value": "Driving Licence", "hint": "State DL number"},
+            {"label": "Passport", "value": "Passport", "hint": "Passport number"},
+            {"label": "Other", "value": "Other", "hint": "Document number"},
+        ],
+        "ratings": [
+            {"label": "5.0", "value": "5"},
+            {"label": "4.5", "value": "4.5"},
+            {"label": "4.0", "value": "4"},
+            {"label": "3.5", "value": "3.5"},
+            {"label": "3.0", "value": "3"},
+        ],
+    }
 from app.schemas.employee import EmployeeCreate, EmployeeResponse, EmployeeUpdate
 from app.schemas.staff_portal import (
     LocationStaffStat,
@@ -91,6 +129,14 @@ async def list_employees(
         filters=filters or None,
     )
     return paginated_response(EmployeeResponse, items, total, params)
+
+
+@router.get("/options", summary="Get dynamic employee form & filter options")
+async def employee_options(
+    actor: ActorContext = Depends(require_permission("employees", "view")),
+) -> dict:
+    """Serve all dropdown/select options from backend (no frontend hardcoding)."""
+    return success_response(data=get_employee_form_options())
 
 
 @router.get("/{employee_id}", summary="Get employee")

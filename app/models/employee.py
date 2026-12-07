@@ -117,11 +117,20 @@ class Employee(TimestampedDocument):
             return v if v else None
         return v
 
+    @field_validator("dob", "join_date", mode="before")
+    @classmethod
+    def clean_optional_date(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            v = v.strip()
+            return v if v else None
+        return v
+
     @field_validator(
         "alt_phone",
         "address",
         "city",
         "pincode",
+        "other_category",
         "experience",
         "id_proof_type",
         "id_proof_number",
@@ -129,6 +138,9 @@ class Employee(TimestampedDocument):
         "pan_number",
         "bank_account_number",
         "bank_ifsc",
+        "designation",
+        "work_history",
+        "previous_employer",
         "notes",
         mode="before",
     )
