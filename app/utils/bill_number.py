@@ -43,6 +43,71 @@ async def _max_prefixed_seq(db, collection: str, field: str, prefix: str) -> int
     return best
 
 
+async def prune_orphan_monthly_bills(db) -> int:
+    """Delete MonthlyBill records whose customer, branch, or assignments no longer exist."""
+    bills = await db["monthly_bills"].find({}).to_list(length=None)
+    if not bills:
+        return 0
+
+    valid_cust_ids = {
+        str(c["_id"])
+        for c in await db["customers"].find({}, {"_id": 1}).to_list(length=None)
+    }
+    valid_loc_ids = {
+        str(l["_id"])
+        for l in await db["locations"].find({}, {"_id": 1}).to_list(length=None)
+    }
+    active_cust_with_asgs = {
+        str(a.get("customer_id"))
+        for a in await db["assignments"]
+        .find({"status": {"$ne": "cancelled"}}, {"customer_id": 1})
+        .to_list(length=None)
+        if a.get("customer_id")
+    }
+
+    orphan_ids = []
+    for mb in bills:
+        cid = str(mb.get("customer_id") or "")
+        lid = mb.get("location_id")
+        if cid not in valid_cust_ids or cid not in active_cust_with_asgs:
+            orphan_ids.append(mb["_id"])
+        elif lid and str(lid) not in valid_loc_ids:
+            orphan_ids.append(mb["_id"])
+
+    if orphan_ids:
+        await db["monthly_bills"].delete_many({"_id": {"$in": orphan_ids}})
+        await sync_all_counters(db)
+    return len(orphan_ids)
+
+
+async def ensure_clean_monthly_bill_sequence(db) -> None:
+    """Prune orphans and compact stale pre-fix gapped bill numbers once so numbering starts from 001."""
+    await prune_orphan_monthly_bills(db)
+
+    if await db["counters"].find_one({"_id": "monthly_bill_seq_v3_clean"}) is None:
+        docs = (
+            await db["monthly_bills"]
+            .find({})
+            .sort([("created_at", 1), ("bill_no", 1)])
+            .to_list(length=None)
+        )
+        nums = [int(d.get("bill_no") or 0) for d in docs]
+        # If bills exist but don't start at 1 (e.g. old #004 left after deleting #001-#003),
+        # re-sequence existing valid bills cleanly from 1 (001, 002, ...).
+        if docs and 1 not in nums:
+            for idx, d in enumerate(docs, start=1):
+                await db["monthly_bills"].update_one(
+                    {"_id": d["_id"]},
+                    {"$set": {"bill_no": idx}},
+                )
+        await sync_all_counters(db)
+        await db["counters"].update_one(
+            {"_id": "monthly_bill_seq_v3_clean"},
+            {"$set": {"done": True}},
+            upsert=True,
+        )
+
+
 async def sync_all_counters(db) -> None:
     """Reconcile sequential counters with live MongoDB collections.
 

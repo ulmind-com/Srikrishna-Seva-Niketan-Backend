@@ -139,6 +139,9 @@ async def test_general_bill_ongoing_and_consolidated_and_dynamic_bill_no(
     assert len(cust_bills) == 1
     b = cust_bills[0]
     assert len(b["line_items"]) == 3
+    assert b["line_items"][0]["assignment_start_date"] == "2026-12-01"
+    assert b["line_items"][0]["assignment_end_date"] == "2026-12-10"
+    assert b["line_items"][0]["assignment_end_time"] == "20:00"
     assert b["line_items"][2]["employee_name"] == "Staff Three"
     assert b["line_items"][2]["is_ongoing"] is True
     assert b["line_items"][2]["from"] == "2026-12-20"
@@ -240,3 +243,71 @@ async def test_general_bill_ongoing_and_consolidated_and_dynamic_bill_no(
     assert issue_after_reset.json()["data"]["bill_no_formatted"] == "001"
 
     await client.delete(f"/api/v1/locations/{str(loc2.id)}", headers=auth_headers)
+
+
+@pytest.mark.asyncio
+async def test_orphan_and_gapped_monthly_bills_compact_to_001(
+    client: AsyncClient, auth_headers: dict
+):
+    await MonthlyBill.find({}).delete()
+    db = MonthlyBill.get_motor_collection().database
+    await db["counters"].delete_many({})
+
+    loc = Location(name="Arambagh HO", code="AR-COMP", city="Arambagh", is_active=True)
+    await loc.insert()
+    cust = Customer(name="Aviram Pal", code="CUST-COMP", phone="8918000000", address="Daulatpur, Word no 15", location_id=str(loc.id))
+    await cust.insert()
+    emp = Employee(
+        name="Kamala Malik",
+        code="EMP-COMP",
+        phone="8900011122",
+        category="aaya",
+        daily_rate=300,
+        verification_status=StaffVerificationStatus.VERIFIED,
+        is_active=True,
+        location_id=str(loc.id),
+    )
+    await emp.insert()
+    asg = Assignment(
+        customer_id=str(cust.id),
+        customer_name=cust.name,
+        employee_id=str(emp.id),
+        employee_name=emp.name,
+        location_id=str(loc.id),
+        place_type=AssignmentPlace.HOME,
+        shift=ShiftType.DAY,
+        start_time="08:00",
+        end_time="20:00",
+        start_date=dt.date(2026, 12, 1),
+        end_date=None,
+        status=AssignmentStatus.ACTIVE,
+        customer_daily_rate=300,
+        employee_daily_rate=200,
+    )
+    await asg.insert()
+
+    # Simulate legacy state: 3 orphan bills (#1..#3 for deleted customer) and live customer stuck on #4
+    await MonthlyBill(key="deleted-cust-1:2026-11", customer_id="deleted-cust-1", month="2026-11", bill_no=1).insert()
+    await MonthlyBill(key="deleted-cust-2:2026-11", customer_id="deleted-cust-2", month="2026-11", bill_no=2).insert()
+    await MonthlyBill(key="deleted-cust-3:2026-11", customer_id="deleted-cust-3", month="2026-11", bill_no=3).insert()
+    await MonthlyBill(
+        key=f"{cust.id}:2026-12",
+        customer_id=str(cust.id),
+        employee_id=str(emp.id),
+        location_id=str(loc.id),
+        month="2026-12",
+        bill_no=4,
+    ).insert()
+
+    res = await client.get(
+        "/api/v1/billing/monthly?month=2026-12&start_date=2026-12-01&end_date=2026-12-31",
+        headers=auth_headers,
+    )
+    assert res.status_code == 200, res.text
+    bills = [b for b in res.json()["data"]["bills"] if b["customer_id"] == str(cust.id)]
+    assert len(bills) == 1
+    assert bills[0]["bill_no"] == 1
+    assert bills[0]["bill_no_formatted"] == "001"
+    assert bills[0]["customer_address"] == "Daulatpur, Word no 15"
+
+    await client.delete(f"/api/v1/locations/{str(loc.id)}", headers=auth_headers)

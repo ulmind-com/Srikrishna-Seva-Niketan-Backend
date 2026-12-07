@@ -26,7 +26,12 @@ from app.models.employee import Employee
 from app.models.enums import AssignmentStatus, ShiftType
 from app.models.location import Location
 from app.schemas.assignment import _format_shift, calculate_duty_days
-from app.utils.bill_number import format_bill_no, next_sequential_bill_no
+from app.utils.bill_number import (
+    ensure_clean_monthly_bill_sequence,
+    format_bill_no,
+    next_sequential_bill_no,
+    prune_orphan_monthly_bills,
+)
 from app.utils.ist_time import today_ist
 
 router = APIRouter(prefix="/billing", tags=["Billing"])
@@ -143,6 +148,8 @@ async def _compute_bills(
     locations = {str(loc.id): loc for loc in await Location.find({}).to_list()}
 
     eff_period_key = period_key or f"{start_date.isoformat()}_{end_date.isoformat()}"
+    db = MonthlyBill.get_motor_collection().database
+    await ensure_clean_monthly_bill_sequence(db)
     issued = {mb.key: mb for mb in await MonthlyBill.find({}).to_list()}
 
     from app.models.finance import Payment
@@ -258,6 +265,10 @@ async def _compute_bills(
                 "start_time": a.start_time,
                 "end_time": a.end_time,
                 "shift_windows": [w.model_dump() for w in a.shift_windows] if a.shift_windows else None,
+                "assignment_start_date": a.start_date.isoformat(),
+                "assignment_start_time": a.start_time,
+                "assignment_end_date": a.end_date.isoformat() if a.end_date else None,
+                "assignment_end_time": a.end_time,
                 "days": days,
                 "daily_rate": rate,
                 "amount": amount,
@@ -363,6 +374,10 @@ async def issue_monthly_bill(
     actor: ActorContext = Depends(require_permission("assignments", "view")),
 ) -> dict:
     """Allocate (or reuse) one consolidated bill number for a customer and period."""
+    db = MonthlyBill.get_motor_collection().database
+    await ensure_clean_monthly_bill_sequence(db)
+    await prune_orphan_monthly_bills(db)
+
     m_start, m_end, _, period_key = _resolve_period(
         payload.month, payload.start_date, payload.end_date
     )
