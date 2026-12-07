@@ -103,12 +103,13 @@ from app.schemas.staff_portal import (
     StaffRegisterRequest,
     VerifyOtpRequest,
 )
+from app.models.base import ImageAsset
 from app.services.cloudinary_service import cloudinary_service
 from app.services.email_service import EmailService
 from app.services.geo_service import geo_service
 from app.services.id_vision_service import id_vision_service, match_id
 from app.services.webpush_service import webpush_service
-from app.utils.files import MAX_IMAGE_BYTES, read_validated_image
+from app.utils.files import DOC_TYPES, MAX_FILE_BYTES, MAX_IMAGE_BYTES, read_validated_image, read_validated_upload
 
 router = APIRouter(prefix="/staff-portal", tags=["Staff Portal"])
 email_service = EmailService()
@@ -694,10 +695,33 @@ async def upload_my_asset(
     if staff.verification_status == StaffVerificationStatus.VERIFIED:
         raise BadRequestException("Your profile is verified and can no longer be edited")
 
-    contents = await read_validated_image(file, MAX_IMAGE_BYTES)
-    asset = await cloudinary_service.upload_image(
-        contents, folder=f"ssn/staff/{staff.code}/{kind}"
+    is_pdf = (
+        kind in {"id_proof", "voter_photo", "pan_photo", "bank_photo"}
+        and (
+            (file.content_type or "").lower() == "application/pdf"
+            or (file.filename or "").lower().endswith(".pdf")
+        )
     )
+    if is_pdf:
+        contents = await read_validated_upload(file, DOC_TYPES, MAX_FILE_BYTES)
+        fasset = await cloudinary_service.upload_file(
+            contents,
+            folder=f"ssn/staff/{staff.code}/{kind}",
+            resource_type="auto",
+            original_filename=file.filename,
+        )
+        asset = ImageAsset(
+            url=fasset.url,
+            public_id=fasset.public_id,
+            format=fasset.format or "pdf",
+            resource_type=fasset.resource_type,
+            original_filename=fasset.original_filename or file.filename,
+        )
+    else:
+        contents = await read_validated_image(file, MAX_IMAGE_BYTES)
+        asset = await cloudinary_service.upload_image(
+            contents, folder=f"ssn/staff/{staff.code}/{kind}"
+        )
 
     setattr(staff, kind, asset)
     staff.touch()

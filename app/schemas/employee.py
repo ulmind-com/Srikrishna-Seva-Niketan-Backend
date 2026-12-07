@@ -5,8 +5,9 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any, List, Optional
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
+from app.api.helpers import build_employee_kyc_documents
 from app.models.base import IdentityDocument, ImageAsset
 from app.models.enums import EmployeeStatus, Gender, StaffVerificationStatus
 from app.schemas.common import IdTimestampSchema
@@ -280,3 +281,10 @@ class EmployeeResponse(IdTimestampSchema):
     verified_by: Optional[str] = None
     rejection_reason: Optional[str] = None
     document_verification: Optional[dict] = None
+    kyc_documents: List[dict] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _populate_kyc_documents(self) -> "EmployeeResponse":
+        if not self.kyc_documents:
+            self.kyc_documents = build_employee_kyc_documents(self)
+        return self

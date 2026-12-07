@@ -246,3 +246,62 @@ async def test_employee_optional_profile_fields_and_backend_options(client, auth
     assert emp2["work_history"] is None
     assert emp2["id_proof_type"] is None
     assert emp2["id_proof_number"] is None
+
+
+@pytest.mark.asyncio
+async def test_employee_kyc_documents_projection_and_pdf_flag(client, auth_headers):
+    """All uploaded KYC docs (images and PDFs) surface in kyc_documents without dropping."""
+    loc = await Location.find_one({})
+    assert loc is not None
+
+    payload = {
+        "name": "Kamala Test",
+        "phone": "9876540099",
+        "location_id": str(loc.id),
+        "id_proof_type": "Aadhaar",
+        "id_proof_number": "12345678910",
+        "documents": [
+            {
+                "doc_type": "Aadhaar",
+                "doc_number": "12345678910",
+                "file": {"url": "https://res.cloudinary.com/demo/aadhaar.jpg", "format": "jpg"},
+            },
+            {
+                "doc_type": "Voter ID",
+                "doc_number": "snv1234566",
+                "file": {
+                    "url": "https://res.cloudinary.com/demo/voter.pdf",
+                    "format": "pdf",
+                    "original_filename": "Mamoni Voter.pdf",
+                },
+            },
+            {
+                "doc_type": "Bank Passbook",
+                "doc_number": "9988776655",
+                "file": {"url": "https://res.cloudinary.com/demo/bank.pdf", "format": "pdf"},
+            },
+        ],
+    }
+    res = await client.post("/api/v1/employees", json=payload, headers=auth_headers)
+    assert res.status_code == 201, res.text
+    emp = res.json()["data"]
+    assert emp["voter_number"] == "snv1234566"
+    assert emp["voter_photo"]["format"] == "pdf"
+    assert emp["bank_account_number"] == "9988776655"
+    assert emp["bank_photo"]["format"] == "pdf"
+
+    kyc_docs = emp["kyc_documents"]
+    voter_item = next((d for d in kyc_docs if d["key"] == "voter"), None)
+    assert voter_item is not None
+    assert voter_item["is_pdf"] is True
+    assert voter_item["url"] == "https://res.cloudinary.com/demo/voter.pdf"
+    assert voter_item["original_filename"] == "Mamoni Voter.pdf"
+
+    primary_item = next((d for d in kyc_docs if d["key"] == "primary_id"), None)
+    assert primary_item is not None
+    assert primary_item["is_pdf"] is False
+    assert primary_item["url"] == "https://res.cloudinary.com/demo/aadhaar.jpg"
+
+    bank_item = next((d for d in kyc_docs if d["key"] == "bank"), None)
+    assert bank_item is not None
+    assert bank_item["is_pdf"] is True

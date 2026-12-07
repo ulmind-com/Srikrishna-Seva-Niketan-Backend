@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from typing import Optional
+from typing import List, Optional
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
-from app.models.base import ImageAsset
+from app.api.helpers import build_employee_kyc_documents
+from app.models.base import IdentityDocument, ImageAsset
 from app.models.enums import EmployeeStatus, Gender, StaffVerificationStatus
 from app.schemas.common import IdTimestampSchema
 
@@ -178,7 +179,15 @@ class StaffProfileResponse(IdTimestampSchema):
     rejection_reason: Optional[str] = None
     join_date: Optional[dt.date] = None
     document_verification: Optional[dict] = None
+    kyc_documents: List[dict] = Field(default_factory=list)
+    documents: List[IdentityDocument] = Field(default_factory=list)
     is_active: bool
+
+    @model_validator(mode="after")
+    def _populate_kyc_documents(self) -> "StaffProfileResponse":
+        if not self.kyc_documents:
+            self.kyc_documents = build_employee_kyc_documents(self)
+        return self
 
 
 class LocationStaffStat(BaseModel):
