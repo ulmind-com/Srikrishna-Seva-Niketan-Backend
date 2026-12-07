@@ -2435,3 +2435,344 @@ async def render_deployment_report_pdf(
 
     doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
     return buf.getvalue()
+
+
+def render_duty_report_csv(items: List[dict]) -> bytes:
+    """Server-generated UTF-8 CSV for detailed duty & profit report."""
+    import csv
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Date Range",
+            "Shift",
+            "Duration (Days)",
+            "Customer Name",
+            "Customer Phone",
+            "Staff Member",
+            "Staff Code",
+            "Posted Location",
+            "Payment Model",
+            "Payment Status",
+            "Customer Fee (INR)",
+            "Staff Payout (INR)",
+            "Expenses (INR)",
+            "Company Profit (INR)",
+            "Margin %",
+            "Status",
+            "Completed At",
+            "Payment Received At",
+            "Payment Received By",
+            "Branch",
+        ]
+    )
+    for r in items:
+        date_rng = f"{r.get('start_date', '')} -> {r['end_date'] if r.get('end_date') else '(ongoing)'}"
+        writer.writerow(
+            [
+                date_rng,
+                r.get("shift_label") or r.get("shift") or "",
+                r.get("duration_days") if r.get("duration_days") is not None else 1,
+                r.get("customer_name") or "",
+                r.get("customer_phone") or "",
+                r.get("employee_name") or "",
+                r.get("employee_code") or "",
+                r.get("place_name") or r.get("place_type") or "",
+                r.get("payment_type") or "",
+                r.get("payment_status") or "",
+                r.get("customer_rate") or 0,
+                r.get("employee_payout") or 0,
+                r.get("other_expense") or 0,
+                r.get("profit") or 0,
+                f"{r.get('margin_pct') or 0}%",
+                r.get("status") or "",
+                r.get("work_completed_at") or "",
+                r.get("payment_received_at") or "",
+                r.get("payment_received_by") or "",
+                r.get("location_name") or "",
+            ]
+        )
+    return buf.getvalue().encode("utf-8-sig")
+
+
+async def render_customer_payments_report_pdf(
+    data: dict,
+    start: str,
+    end: str,
+    branch_name: str,
+    org: Optional[dict] = None,
+) -> bytes:
+    """Server-generated Customer Billing vs Collection Report (A4 Portrait PDF)."""
+    if org is None:
+        org = await get_org_context()
+    st = _styles()
+
+    buf = io.BytesIO()
+    page_sz = portrait(A4)
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=page_sz,
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=21 * mm,
+        bottomMargin=12 * mm,
+        title="Customer Payment & Collection Report",
+    )
+    avail_w = page_sz[0] - doc.leftMargin - doc.rightMargin
+
+    def _on_page(canvas, d):
+        _draw_banner_canvas(
+            canvas,
+            d,
+            org_name=org["org_name"],
+            subtitle=f"Customer Collection Report · {branch_name}",
+            right_title=f"Collection: {float(data.get('collection_rate_pct') or 0):.1f}%",
+            right_sub=f"{format_slash_date(start)} - {format_slash_date(end)}",
+            banner_color=C_DARK_BLUE,
+        )
+
+    story: List[Any] = []
+    sum_rows = [
+        [
+            _p("Total Billed", st["th_c"]),
+            _p("Cash Collected", st["th_c"]),
+            _p("Outstanding Due", st["th_c"]),
+            _p("Collection Rate", st["th_c"]),
+        ],
+        [
+            _p(format_inr(data.get("total_billed", 0)), st["center_bold"]),
+            _p(format_inr(data.get("total_paid", 0)), ParagraphStyle("cg", parent=st["center_bold"], textColor=C_PRIMARY)),
+            _p(format_inr(data.get("total_pending", 0)), ParagraphStyle("cd", parent=st["center_bold"], textColor=C_ROSE)),
+            _p(f"{float(data.get('collection_rate_pct') or 0):.1f}%", st["center_bold"]),
+        ],
+    ]
+    st_tbl = Table(sum_rows, colWidths=[avail_w / 4.0] * 4)
+    st_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), C_DARK_BLUE),
+                ("BACKGROUND", (0, 1), (-1, 1), C_ALT_ROW),
+                ("GRID", (0, 0), (-1, -1), 0.45, C_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    story.extend([st_tbl, Spacer(1, 4 * mm)])
+
+    customers = data.get("customers") or []
+    cols = [avail_w * 0.24, avail_w * 0.14, avail_w * 0.11, avail_w * 0.13, avail_w * 0.13, avail_w * 0.13, avail_w * 0.12]
+    rows: List[List[Any]] = [
+        [
+            _p("Customer", st["th"]),
+            _p("Phone", st["th"]),
+            _p("Bill No", st["th_c"]),
+            _p("Invoiced", st["th_r"]),
+            _p("Received", st["th_r"]),
+            _p("Pending", st["th_r"]),
+            _p("Status", st["th_c"]),
+        ]
+    ]
+    for c in customers:
+        b_lbl = f"#{c['bill_no_formatted']}" if c.get("bill_no_formatted") else "—"
+        rows.append(
+            [
+                _p(str(c.get("customer_name") or ""), st["bold_sm"]),
+                _p(str(c.get("phone") or "—"), st["small"]),
+                _p(b_lbl, st["center"]),
+                _p(format_inr(c.get("invoiced_amount") or 0), st["right"]),
+                _p(format_inr(c.get("total_paid") or 0), st["right"]),
+                _p(format_inr(c.get("pending") or 0), st["right"]),
+                _p(str(c.get("status") or "pending").replace("_", " ").title(), st["center"]),
+            ]
+        )
+    if not customers:
+        rows.append([_p("—", st["small"]), _p("No customer records found.", st["muted"]), "", "", "", "", ""])
+
+    tbl = Table(rows, colWidths=cols, repeatRows=1)
+    tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), C_SLATE),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, C_LIGHT_BG]),
+                ("GRID", (0, 0), (-1, -1), 0.35, C_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+            ]
+        )
+    )
+    story.append(tbl)
+    doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
+    return buf.getvalue()
+
+
+def render_customer_payments_report_excel(
+    data: dict,
+    start: str,
+    end: str,
+    branch_name: str,
+) -> bytes:
+    """Server-generated Customer Billing & Collection Excel (.xlsx)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Customer Payments"
+
+    headers = ["Customer", "Phone", "Bill No", "Invoiced (INR)", "Received (INR)", "Outstanding (INR)", "Status", "Payments", "Last Payment"]
+    ws.append([f"Customer Collection Report · {branch_name} ({start} to {end})"])
+    ws.append(headers)
+    for cell in ws[2]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill(start_color="0B4A8B", end_color="0B4A8B", fill_type="solid")
+        cell.alignment = Alignment(horizontal="center")
+
+    for c in data.get("customers") or []:
+        ws.append(
+            [
+                c.get("customer_name") or "",
+                c.get("phone") or "",
+                f"#{c['bill_no_formatted']}" if c.get("bill_no_formatted") else "",
+                int(c.get("invoiced_amount") or 0),
+                int(c.get("total_paid") or 0),
+                int(c.get("pending") or 0),
+                str(c.get("status") or ""),
+                int(c.get("payment_count") or 0),
+                str(c.get("last_payment") or ""),
+            ]
+        )
+
+    for col in ws.columns:
+        col_letter = get_column_letter(col[0].column)
+        max_len = max((len(str(cell.value or "")) for cell in col), default=10)
+        ws.column_dimensions[col_letter].width = min(max_len + 4, 36)
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+async def render_staff_distribution_pdf(
+    data: dict,
+    branch_name: str,
+    org: Optional[dict] = None,
+) -> bytes:
+    """Server-generated Staff Distribution, Active Engagements & Vacancy Report (A4 Portrait PDF)."""
+    if org is None:
+        org = await get_org_context()
+    st = _styles()
+
+    buf = io.BytesIO()
+    page_sz = portrait(A4)
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=page_sz,
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=21 * mm,
+        bottomMargin=12 * mm,
+        title="Staff Distribution & Vacancy Report",
+    )
+    avail_w = page_sz[0] - doc.leftMargin - doc.rightMargin
+
+    def _on_page(canvas, d):
+        _draw_banner_canvas(
+            canvas,
+            d,
+            org_name=org["org_name"],
+            subtitle=f"Staff Distribution & Vacancy Report · {branch_name}",
+            right_title=f"Free: {data.get('free_staff_count', 0)} / {data.get('total_staff', 0)}",
+            right_sub=f"Generated: {now_ist().strftime('%d/%m/%Y %I:%M %p IST')}",
+            banner_color=C_PRIMARY,
+        )
+
+    story: List[Any] = []
+    sum_rows = [
+        [_p("Total Staff", st["th_c"]), _p("Assigned", st["th_c"]), _p("Free / Vacant", st["th_c"]), _p("Active Customers", st["th_c"])],
+        [
+            _p(str(data.get("total_staff", 0)), st["center_bold"]),
+            _p(str(data.get("assigned_staff", 0)), st["center_bold"]),
+            _p(str(data.get("free_staff_count", 0)), ParagraphStyle("fr", parent=st["center_bold"], textColor=C_PRIMARY)),
+            _p(str(data.get("total_customers", 0)), st["center_bold"]),
+        ],
+    ]
+    st_tbl = Table(sum_rows, colWidths=[avail_w / 4.0] * 4)
+    st_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), C_PRIMARY),
+                ("BACKGROUND", (0, 1), (-1, 1), C_ALT_ROW),
+                ("GRID", (0, 0), (-1, -1), 0.45, C_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    story.extend([st_tbl, Spacer(1, 4 * mm)])
+
+    story.append(_p("ACTIVE CUSTOMER ENGAGEMENTS", st["bold"]))
+    story.append(Spacer(1, 1.5 * mm))
+    c_cols = [avail_w * 0.26, avail_w * 0.16, avail_w * 0.28, avail_w * 0.30]
+    c_rows: List[List[Any]] = [
+        [_p("Customer", st["th"]), _p("Phone", st["th"]), _p("Address", st["th"]), _p("Assigned Staff", st["th"])]
+    ]
+    for c in data.get("customers") or []:
+        staff_str = ", ".join(f"{s['employee_name']} ({s.get('shift', '')})" for s in (c.get("staff") or [])) or "—"
+        c_rows.append(
+            [
+                _p(str(c.get("customer_name") or ""), st["bold_sm"]),
+                _p(str(c.get("phone") or "—"), st["small"]),
+                _p(str(c.get("address") or "—"), st["small"]),
+                _p(staff_str, st["small"]),
+            ]
+        )
+    if not (data.get("customers") or []):
+        c_rows.append([_p("—", st["small"]), _p("No active customer assignments.", st["muted"]), "", ""])
+    c_tbl = Table(c_rows, colWidths=c_cols, repeatRows=1)
+    c_tbl.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_SLATE), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, C_LIGHT_BG]), ("GRID", (0, 0), (-1, -1), 0.35, C_BORDER), ("TOPPADDING", (0, 0), (-1, -1), 3.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5)]))
+    story.extend([c_tbl, Spacer(1, 4 * mm)])
+
+    free_list = data.get("free_staff") or []
+    story.append(_p(f"FREE / AVAILABLE STAFF ({len(free_list)})", st["bold"]))
+    story.append(Spacer(1, 1.5 * mm))
+    f_cols = [avail_w * 0.08, avail_w * 0.36, avail_w * 0.28, avail_w * 0.28]
+    f_rows: List[List[Any]] = [[_p("Sl", st["th_c"]), _p("Staff Name", st["th"]), _p("Category", st["th"]), _p("Phone", st["th"])]]
+    for idx, emp in enumerate(free_list, start=1):
+        f_rows.append(
+            [
+                _p(str(idx), st["center"]),
+                _p(str(emp.get("name") or ""), st["bold_sm"]),
+                _p(str(emp.get("category") or "—"), st["small"]),
+                _p(str(emp.get("phone") or "—"), st["small"]),
+            ]
+        )
+    if not free_list:
+        f_rows.append([_p("—", st["center"]), _p("All active staff are currently deployed.", st["muted"]), "", ""])
+    f_tbl = Table(f_rows, colWidths=f_cols, repeatRows=1)
+    f_tbl.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), C_PRIMARY), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, C_LIGHT_BG]), ("GRID", (0, 0), (-1, -1), 0.35, C_BORDER), ("TOPPADDING", (0, 0), (-1, -1), 3.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5)]))
+    story.append(f_tbl)
+
+    doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
+    return buf.getvalue()
+
+
+def render_activity_logs_csv(items: Sequence[Any]) -> bytes:
+    """Server-generated UTF-8 CSV export for admin audit logs."""
+    import csv
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Time (UTC)", "User", "Action", "Entity", "Description", "IP"])
+    for l in items:
+        created = getattr(l, "created_at", None)
+        created_str = created.isoformat() if created else ""
+        writer.writerow(
+            [
+                created_str,
+                getattr(l, "user_email", "") or "",
+                str(getattr(l, "action", "") or ""),
+                getattr(l, "entity", "") or "",
+                getattr(l, "description", "") or "",
+                getattr(l, "ip_address", "") or "",
+            ]
+        )
+    return buf.getvalue().encode("utf-8-sig")

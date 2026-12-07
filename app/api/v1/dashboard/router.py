@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.api.helpers import paginated_response, serialize_list
 from app.core.pagination import PaginationParams, pagination_params
@@ -16,6 +16,7 @@ from app.schemas.content import ContactResponse
 from app.schemas.misc import ActivityLogResponse
 from app.services.activity_service import activity_service
 from app.services.dashboard_service import dashboard_service
+from app.services.document_service import render_activity_logs_csv
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
@@ -88,3 +89,23 @@ async def activity_logs(
         action=action, entity=entity, user_id=user_id,
     )
     return paginated_response(ActivityLogResponse, items, total, params)
+
+
+@router.get("/activity-logs/export", summary="Export admin activity logs as server CSV")
+async def export_activity_logs(
+    search: Optional[str] = Query(None),
+    action: Optional[str] = Query(None),
+    entity: Optional[str] = Query(None),
+    user_id: Optional[str] = Query(None),
+    _: ActorContext = Depends(require_permission("activity_logs", "view")),
+) -> Response:
+    items, _ = await activity_service.paginate(
+        page=1, page_size=5000, search=search,
+        action=action, entity=entity, user_id=user_id,
+    )
+    csv_bytes = render_activity_logs_csv(items)
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="activity-logs.csv"'},
+    )

@@ -129,6 +129,8 @@ async def test_all_pdf_and_excel_endpoints_generated_server_side(
         f"/api/v1/payments/staff-statement/pdf?employee_id={emp.id}&month=2026-12",
         f"/api/v1/reports/summary-pdf?start=2026-11-01&end=2026-12-31&period_label=Nov-Dec",
         f"/api/v1/reports/duties/pdf?start=2026-11-01&end=2026-12-31",
+        "/api/v1/reports/customer-payments/pdf?start=2026-11-01&end=2026-12-31",
+        "/api/v1/reports/distribution/pdf",
         "/api/v1/assignments/deployment/pdf",
     ]
     for url in pdf_urls:
@@ -140,11 +142,20 @@ async def test_all_pdf_and_excel_endpoints_generated_server_side(
     xlsx_urls = [
         "/api/v1/billing/monthly/excel?month=2026-12&start_date=2026-12-01&end_date=2026-12-31",
         "/api/v1/reports/duties/excel?start=2026-11-01&end=2026-12-31",
+        "/api/v1/reports/customer-payments/excel?start=2026-11-01&end=2026-12-31",
     ]
     for url in xlsx_urls:
         r = await client.get(url, headers=auth_headers)
         assert r.status_code == 200, f"{url} -> {r.status_code}: {r.text}"
         assert "spreadsheetml" in r.headers["content-type"]
         assert r.content.startswith(b"PK"), f"{url} did not return valid XLSX zip bytes"
+
+    for csv_url in (
+        "/api/v1/reports/duties/csv?start=2026-11-01&end=2026-12-31",
+        "/api/v1/dashboard/activity-logs/export",
+    ):
+        rc = await client.get(csv_url, headers=auth_headers)
+        assert rc.status_code == 200, f"{csv_url} -> {rc.status_code}: {rc.text}"
+        assert "text/csv" in rc.headers["content-type"]
 
     await client.delete(f"/api/v1/locations/{loc_id}", headers=auth_headers)

@@ -12,9 +12,13 @@ from app.dependencies.auth import ActorContext, require_permission
 from app.models.location import Location
 from app.services import report_service
 from app.services.document_service import (
+    render_customer_payments_report_excel,
+    render_customer_payments_report_pdf,
+    render_duty_report_csv,
     render_duty_report_excel,
     render_duty_report_pdf,
     render_reports_summary_pdf,
+    render_staff_distribution_pdf,
 )
 
 router = APIRouter(prefix="/reports", tags=["Reports"])
@@ -209,4 +213,91 @@ async def report_duties_excel(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.get("/duties/csv", summary="Download detailed duty & payment ledger CSV from server")
+async def report_duties_csv(
+    start: Optional[dt.date] = Query(None),
+    end: Optional[dt.date] = Query(None),
+    payment_type: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    location_id: Optional[str] = Query(None),
+    actor: ActorContext = Depends(require_permission("reports", "view")),
+) -> Response:
+    scope = _effective_scope(actor, location_id)
+    data = await report_service.duty_report(
+        scope, start=start, end=end, payment_type=payment_type, status=status
+    )
+    csv_bytes = render_duty_report_csv(data.get("items", []))
+    s_str = start.isoformat() if start else "all"
+    e_str = end.isoformat() if end else "all"
+    fname = f"duty_report_{s_str}_to_{e_str}.csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.get("/customer-payments/pdf", summary="Download Customer Collection Report PDF from server")
+async def report_customer_payments_pdf(
+    start: Optional[dt.date] = Query(None),
+    end: Optional[dt.date] = Query(None),
+    location_id: Optional[str] = Query(None),
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("reports", "view")),
+) -> Response:
+    scope = _effective_scope(actor, location_id)
+    data = await report_service.customer_payments(scope, start, end)
+    b_name = await _branch_label(actor, location_id)
+    s_str = start.isoformat() if start else "all"
+    e_str = end.isoformat() if end else "all"
+    pdf_bytes = await render_customer_payments_report_pdf(data, s_str, e_str, b_name)
+    disp = "inline" if inline else "attachment"
+    fname = f"customer_payments_{s_str}_to_{e_str}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
+    )
+
+
+@router.get("/customer-payments/excel", summary="Download Customer Collection Report Excel from server")
+async def report_customer_payments_excel(
+    start: Optional[dt.date] = Query(None),
+    end: Optional[dt.date] = Query(None),
+    location_id: Optional[str] = Query(None),
+    actor: ActorContext = Depends(require_permission("reports", "view")),
+) -> Response:
+    scope = _effective_scope(actor, location_id)
+    data = await report_service.customer_payments(scope, start, end)
+    b_name = await _branch_label(actor, location_id)
+    s_str = start.isoformat() if start else "all"
+    e_str = end.isoformat() if end else "all"
+    xlsx_bytes = render_customer_payments_report_excel(data, s_str, e_str, b_name)
+    fname = f"customer_payments_{s_str}_to_{e_str}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.get("/distribution/pdf", summary="Download Staff Distribution & Vacancy Report PDF from server")
+async def report_distribution_pdf(
+    location_id: Optional[str] = Query(None),
+    inline: bool = Query(False),
+    actor: ActorContext = Depends(require_permission("reports", "view")),
+) -> Response:
+    scope = _effective_scope(actor, location_id)
+    data = await report_service.distribution(scope)
+    b_name = await _branch_label(actor, location_id)
+    pdf_bytes = await render_staff_distribution_pdf(data, b_name)
+    disp = "inline" if inline else "attachment"
+    fname = "staff_distribution_report.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{fname}"'},
     )
