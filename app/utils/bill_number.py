@@ -1,11 +1,23 @@
-"""Sequential invoice / bill numbering starting from 001 (1, 2, 3...) — 100% DB-backed."""
+"""Sequential invoice / bill numbering starting from 001 (1, 2, 3...) — 100% DB-backed & concurrency-safe."""
 
 from __future__ import annotations
 
+import asyncio
 import re
-from typing import Optional
+from typing import Dict, Optional
 
 from pymongo import ReturnDocument
+
+# Per-counter async locks coalesce high-concurrency requests inside each worker process.
+_COUNTER_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_lock(key: str) -> asyncio.Lock:
+    lock = _COUNTER_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _COUNTER_LOCKS[key] = lock
+    return lock
 
 
 def format_bill_no(bill_no: Optional[int]) -> Optional[str]:
@@ -13,6 +25,12 @@ def format_bill_no(bill_no: Optional[int]) -> Optional[str]:
     if bill_no is None:
         return None
     return f"{int(bill_no):03d}"
+
+
+def _counter_spec(counter_kind: str) -> tuple[str, str]:
+    if counter_kind == "monthly":
+        return "monthly_bill_seq_v2", "monthly_bills"
+    return "assignment_bill_seq_v2", "assignments"
 
 
 async def _max_int_bill_no(db, collection: str) -> int:
@@ -45,7 +63,7 @@ async def _max_prefixed_seq(db, collection: str, field: str, prefix: str) -> int
 
 async def prune_orphan_monthly_bills(db) -> int:
     """Delete MonthlyBill records whose customer, branch, or assignments no longer exist."""
-    bills = await db["monthly_bills"].find({}).to_list(length=None)
+    bills = await db["monthly_bills"].find({}, {"customer_id": 1, "location_id": 1}).to_list(length=None)
     if not bills:
         return 0
 
@@ -81,10 +99,18 @@ async def prune_orphan_monthly_bills(db) -> int:
 
 
 async def ensure_clean_monthly_bill_sequence(db) -> None:
-    """Prune orphans and compact stale pre-fix gapped bill numbers once so numbering starts from 001."""
-    await prune_orphan_monthly_bills(db)
+    """Prune orphans and compact stale pre-fix gapped bill numbers once so numbering starts from 001.
 
-    if await db["counters"].find_one({"_id": "monthly_bill_seq_v3_clean"}) is None:
+    Uses an indexed primary-key marker lookup in ``counters`` so repeated hot requests
+    execute in <1ms without scanning collections once cleaned.
+    """
+    if await db["counters"].find_one({"_id": "monthly_bill_seq_v3_clean"}) is not None:
+        return
+
+    async with _get_lock("monthly_bill_seq_v3_clean"):
+        if await db["counters"].find_one({"_id": "monthly_bill_seq_v3_clean"}) is not None:
+            return
+        await prune_orphan_monthly_bills(db)
         docs = (
             await db["monthly_bills"]
             .find({})
@@ -92,8 +118,6 @@ async def ensure_clean_monthly_bill_sequence(db) -> None:
             .to_list(length=None)
         )
         nums = [int(d.get("bill_no") or 0) for d in docs]
-        # If bills exist but don't start at 1 (e.g. old #004 left after deleting #001-#003),
-        # re-sequence existing valid bills cleanly from 1 (001, 002, ...).
         if docs and 1 not in nums:
             for idx, d in enumerate(docs, start=1):
                 await db["monthly_bills"].update_one(
@@ -109,11 +133,7 @@ async def ensure_clean_monthly_bill_sequence(db) -> None:
 
 
 async def sync_all_counters(db) -> None:
-    """Reconcile sequential counters with live MongoDB collections.
-
-    Ensures deleting branches/customers/bills resets empty counters back to 0
-    so new bills/receipts start cleanly from 001 again.
-    """
+    """Reconcile sequential counters with live MongoDB collections."""
     monthly_max = await _max_int_bill_no(db, "monthly_bills")
     asg_max = await _max_int_bill_no(db, "assignments")
     rcp_max = await _max_prefixed_seq(db, "payments", "receipt_no", "RCP-")
@@ -133,81 +153,80 @@ async def sync_all_counters(db) -> None:
 
 
 async def next_sequential_bill_no(db, counter_kind: str) -> int:
-    """Allocate sequential 1-based bill number ('monthly' or 'assignment') from DB."""
-    if counter_kind == "monthly":
-        v2_id = "monthly_bill_seq_v2"
-        live_max = await _max_int_bill_no(db, "monthly_bills")
-    else:
-        v2_id = "assignment_bill_seq_v2"
-        live_max = await _max_int_bill_no(db, "assignments")
-
-    if live_max == 0:
+    """Atomically allocate sequential 1-based bill number ('monthly' or 'assignment') from DB."""
+    v2_id, coll = _counter_spec(counter_kind)
+    async with _get_lock(v2_id):
+        live_max = await _max_int_bill_no(db, coll)
         await db["counters"].update_one(
             {"_id": v2_id},
-            {"$set": {"seq": 0}},
+            {"$setOnInsert": {"seq": live_max}},
             upsert=True,
         )
-    else:
-        await db["counters"].update_one(
+        if live_max > 0:
+            await db["counters"].update_one(
+                {"_id": v2_id, "seq": {"$lt": live_max}},
+                {"$set": {"seq": live_max}},
+            )
+        res = await db["counters"].find_one_and_update(
             {"_id": v2_id},
-            {"$max": {"seq": live_max}},
+            {"$inc": {"seq": 1}},
             upsert=True,
+            return_document=ReturnDocument.AFTER,
         )
+        return int(res["seq"])
 
-    res = await db["counters"].find_one_and_update(
-        {"_id": v2_id},
-        {"$inc": {"seq": 1}},
-        upsert=True,
-        return_document=ReturnDocument.AFTER,
-    )
-    return int(res["seq"])
+
+async def rollback_unused_seq(db, counter_kind: str, allocated_no: int) -> None:
+    """Roll back an unconsumed sequence increment after a concurrent race lost on insert."""
+    v2_id, _ = _counter_spec(counter_kind)
+    async with _get_lock(v2_id):
+        await db["counters"].update_one(
+            {"_id": v2_id, "seq": allocated_no},
+            {"$inc": {"seq": -1}},
+        )
 
 
 async def next_receipt_no(db) -> str:
     """Allocate sequential client receipt number ('RCP-001', 'RCP-002', ...)."""
-    live_max = await _max_prefixed_seq(db, "payments", "receipt_no", "RCP-")
-    if live_max == 0:
+    async with _get_lock("payment_receipt_seq"):
+        live_max = await _max_prefixed_seq(db, "payments", "receipt_no", "RCP-")
         await db["counters"].update_one(
             {"_id": "payment_receipt_seq"},
-            {"$set": {"seq": 0}},
+            {"$setOnInsert": {"seq": live_max}},
             upsert=True,
         )
-    else:
-        await db["counters"].update_one(
+        if live_max > 0:
+            await db["counters"].update_one(
+                {"_id": "payment_receipt_seq", "seq": {"$lt": live_max}},
+                {"$set": {"seq": live_max}},
+            )
+        res = await db["counters"].find_one_and_update(
             {"_id": "payment_receipt_seq"},
-            {"$max": {"seq": live_max}},
+            {"$inc": {"seq": 1}},
             upsert=True,
+            return_document=ReturnDocument.AFTER,
         )
-
-    res = await db["counters"].find_one_and_update(
-        {"_id": "payment_receipt_seq"},
-        {"$inc": {"seq": 1}},
-        upsert=True,
-        return_document=ReturnDocument.AFTER,
-    )
-    return f"RCP-{int(res['seq']):03d}"
+        return f"RCP-{int(res['seq']):03d}"
 
 
 async def next_staff_voucher_no(db) -> str:
     """Allocate sequential staff payout voucher number ('PAY-001', 'PAY-002', ...)."""
-    live_max = await _max_prefixed_seq(db, "staff_payments", "voucher_no", "PAY-")
-    if live_max == 0:
+    async with _get_lock("staff_payment_seq"):
+        live_max = await _max_prefixed_seq(db, "staff_payments", "voucher_no", "PAY-")
         await db["counters"].update_one(
             {"_id": "staff_payment_seq"},
-            {"$set": {"seq": 0}},
+            {"$setOnInsert": {"seq": live_max}},
             upsert=True,
         )
-    else:
-        await db["counters"].update_one(
+        if live_max > 0:
+            await db["counters"].update_one(
+                {"_id": "staff_payment_seq", "seq": {"$lt": live_max}},
+                {"$set": {"seq": live_max}},
+            )
+        res = await db["counters"].find_one_and_update(
             {"_id": "staff_payment_seq"},
-            {"$max": {"seq": live_max}},
+            {"$inc": {"seq": 1}},
             upsert=True,
+            return_document=ReturnDocument.AFTER,
         )
-
-    res = await db["counters"].find_one_and_update(
-        {"_id": "staff_payment_seq"},
-        {"$inc": {"seq": 1}},
-        upsert=True,
-        return_document=ReturnDocument.AFTER,
-    )
-    return f"PAY-{int(res['seq']):03d}"
+        return f"PAY-{int(res['seq']):03d}"

@@ -99,52 +99,9 @@ def compute_assignment_financials(
     a: Any, today: Optional[dt.date] = None
 ) -> tuple[float, int, int, int, bool]:
     """Single source of truth for (duty_days, bill, payout, other_expense, is_ended)."""
-    ref_today = today or today_ist()
-    status_val = str(getattr(a.status, "value", a.status))
-    is_ended = a.end_date is not None or status_val in (
-        AssignmentStatus.COMPLETED.value,
-        AssignmentStatus.REPLACED.value,
-    )
-    if a.end_date is not None:
-        duty_days = calculate_duty_days(
-            a.start_date,
-            a.end_date,
-            a.start_time,
-            a.end_time,
-            a.shift,
-            a.duty_breaks,
-            a.shift_windows,
-            is_handover=(status_val == AssignmentStatus.REPLACED.value),
-        )
-    elif a.days_worked is not None:
-        duty_days = float(a.days_worked)
-    else:
-        duty_days = max(1.0, float((ref_today - a.start_date).days + 1))
+    from app.services.billing_engine import compute_assignment_financials_exact
 
-    if not is_ended:
-        return duty_days, 0, 0, 0, False
-
-    if a.customer_daily_rate is not None:
-        bill = int(round(a.customer_daily_rate * duty_days))
-    elif a.customer_rate is not None:
-        bill = int(a.customer_rate)
-    elif getattr(a, "contract_amount", None) is not None:
-        bill = int(a.contract_amount)
-    else:
-        bill = 0
-
-    if a.employee_daily_rate is not None:
-        payout = int(round(a.employee_daily_rate * duty_days))
-    else:
-        payout = int(a.employee_payout or 0)
-
-    daily_other = getattr(a, "daily_other_expense", None)
-    if daily_other is not None:
-        other_expense = int(round(daily_other * duty_days))
-    else:
-        other_expense = int(a.other_expense or 0)
-
-    return duty_days, bill, payout, other_expense, True
+    return compute_assignment_financials_exact(a, today)
 
 
 _SHIFT_LABEL = {
@@ -421,6 +378,9 @@ class AssignmentResponse(IdTimestampSchema):
     @model_validator(mode="after")
     def sync_fractional_days_and_amounts(self) -> Self:
         if self.start_date and self.end_date:
+            from app.services.billing_engine import days_round, money_round
+            from decimal import Decimal
+
             duty_days = calculate_duty_days(
                 self.start_date,
                 self.end_date,
@@ -432,13 +392,14 @@ class AssignmentResponse(IdTimestampSchema):
                 is_handover=(self.status == AssignmentStatus.REPLACED),
             )
             if duty_days > 0 or self.status in (AssignmentStatus.REPLACED, AssignmentStatus.CANCELLED):
-                self.days_worked = duty_days
+                self.days_worked = days_round(duty_days)
+                d_dec = Decimal(str(self.days_worked))
                 if self.customer_daily_rate is not None:
-                    self.customer_rate = int(round(self.customer_daily_rate * duty_days))
+                    self.customer_rate = money_round(Decimal(int(self.customer_daily_rate)) * d_dec)
                 if self.employee_daily_rate is not None:
-                    self.employee_payout = int(round(self.employee_daily_rate * duty_days))
+                    self.employee_payout = money_round(Decimal(int(self.employee_daily_rate)) * d_dec)
                 if self.daily_other_expense is not None:
-                    self.other_expense = int(round(self.daily_other_expense * duty_days))
+                    self.other_expense = money_round(Decimal(int(self.daily_other_expense)) * d_dec)
         return self
 
 

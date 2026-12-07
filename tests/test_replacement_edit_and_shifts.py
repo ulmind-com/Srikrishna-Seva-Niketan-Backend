@@ -385,16 +385,17 @@ async def test_general_bill_handover_dates_times_and_days(
     assert li1["to_time"] == "07:00"
     assert li1["days"] == 14.0
 
-    # 4. General Bill for Nov 1..30 must NOT bill ongoing emp2 yet (no end_date / not completed)!
+    # 4. General Bill for Nov 1..30 bills BOTH handover emp1 (14d) AND ongoing emp2 (16d through Nov 30) consolidated!
     bill_full_ongoing = await client.get(
         f"/api/v1/billing/monthly?start_date=2026-11-01&end_date=2026-11-30&customer_id={cust_id}",
         headers=auth_headers,
     )
     assert bill_full_ongoing.status_code == 200, bill_full_ongoing.text
     b_ongoing = bill_full_ongoing.json()["data"]["bills"][0]
-    assert b_ongoing["total_days"] == 14.0
-    assert b_ongoing["total_amount"] == 14000
-    assert len(b_ongoing["line_items"]) == 1
+    assert b_ongoing["total_days"] == 30.0
+    assert b_ongoing["total_amount"] == 30000
+    assert [li["days"] for li in b_ongoing["line_items"]] == [14.0, 16.0]
+    assert b_ongoing["line_items"][1]["is_ongoing"] is True
 
     # Issuing an individual bill for ongoing emp2 before work ends must also fail cleanly (400)
     a2_id = rep.json()["data"]["new_assignment"]["id"]
@@ -619,15 +620,17 @@ async def test_attendance_payslips_reports_match_assignment_24h_days_and_payout(
     assert emp1_row["payable_days"] == 14.0
     assert emp1_row["gross_pay"] == 4200
 
-    # 4. General Bill matches 14 days = Rs 7,000
+    # 4. General Bill matches 14 days (Rs 7,000) for emp1 + ongoing 16 days (Rs 8,000) for emp2 = 30 days (Rs 15,000)
     bill_res = await client.get(
         f"/api/v1/billing/monthly?start_date=2026-11-01&end_date=2026-11-30&customer_id={cust_id}",
         headers=auth_headers,
     )
     assert bill_res.status_code == 200, bill_res.text
     bill = bill_res.json()["data"]["bills"][0]
-    assert bill["total_days"] == 14.0
-    assert bill["total_amount"] == 7000
+    assert bill["total_days"] == 30.0
+    assert bill["total_amount"] == 15000
+    assert bill["line_items"][0]["days"] == 14.0
+    assert bill["line_items"][0]["amount"] == 7000
 
     # 5. Report P&L and Financial report match Assignment exact totals (7000 / 4200 / 700 / profit=2100)
     pnl = await report_service.profit_loss({}, dt.date(2026, 11, 1), dt.date(2026, 11, 30))

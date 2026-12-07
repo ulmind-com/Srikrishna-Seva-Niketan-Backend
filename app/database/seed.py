@@ -249,26 +249,23 @@ async def sync_duty_days_and_orphan_attendance() -> None:
             "assignment_id": {"$exists": True, "$nin": list(valid_ids)}
         })
 
-        # Recalculate any assignments with start_date and end_date
+        # Recalculate any assignments with start_date and end_date using unified billing engine
+        from app.services.billing_engine import (
+            compute_assignment_financials_exact,
+            recompute_assignment_stored_totals,
+        )
         for a in all_asgs:
-            if a.start_date and a.end_date:
-                duty_days = calculate_duty_days(a.start_date, a.end_date, a.start_time, a.end_time, a.shift)
+            if a.start_date and a.end_date and a.status != AssignmentStatus.CANCELLED:
+                duty_days, exp_bill, exp_payout, exp_other, _ = compute_assignment_financials_exact(a)
                 if duty_days > 0:
-                    changed = False
-                    if a.days_worked != duty_days:
-                        a.days_worked = duty_days
-                        changed = True
-                    if a.customer_daily_rate:
-                        expected_cr = int(round(a.customer_daily_rate * duty_days))
-                        if a.customer_rate != expected_cr:
-                            a.customer_rate = expected_cr
-                            changed = True
-                    if a.employee_daily_rate:
-                        expected_ep = int(round(a.employee_daily_rate * duty_days))
-                        if a.employee_payout != expected_ep:
-                            a.employee_payout = expected_ep
-                            changed = True
+                    changed = (
+                        a.days_worked != duty_days
+                        or (a.customer_daily_rate is not None and a.customer_rate != exp_bill)
+                        or (a.employee_daily_rate is not None and a.employee_payout != exp_payout)
+                        or (a.daily_other_expense is not None and a.other_expense != exp_other)
+                    )
                     if changed:
+                        recompute_assignment_stored_totals(a)
                         await a.save()
                         logger.info("Synced duty days and billing for assignment", extra={"assignment_id": str(a.id), "days": duty_days})
     except Exception as e:

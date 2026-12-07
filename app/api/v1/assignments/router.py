@@ -52,8 +52,15 @@ from app.services.dashboard_service import invalidate_dashboard_cache
 from app.services.email_service import email_service
 from app.services.geo_service import geo_service
 from app.services.notification_service import notification_service
+from app.services.billing_engine import (
+    calculate_assignment_period_slice,
+    days_round,
+    derive_assignment_stored_totals,
+    issue_assignment_bill_atomic,
+    recompute_assignment_stored_totals,
+)
 from app.services.payroll_service import sync_assignment_attendance
-from app.utils.bill_number import format_bill_no, next_receipt_no, next_sequential_bill_no
+from app.utils.bill_number import format_bill_no, next_receipt_no
 from app.utils.ist_time import now_ist, today_ist
 
 logger = logging.getLogger(__name__)
@@ -140,95 +147,15 @@ def _derive_amounts(
     days_worked: Optional[float] = None,
     existing: Optional[Assignment] = None,
 ) -> dict:
-    """Set stored totals from the per-day rates: total = daily_rate × total_days.
-
-    Supports fractional days (e.g. 14.5 days) calculated via calculate_duty_days.
-    Only runs when the engagement has a concrete end_date (a closed span). An
-    explicit ``customer_rate`` / ``employee_payout`` in the payload always wins.
-    Open-ended engagements keep null totals and are billed per calendar month.
-    """
-    if not start:
-        return data
-    if not end:
-        # Clearing end_date on edit turns a closed engagement back into ongoing.
-        if existing is not None and "end_date" in data and data["end_date"] is None:
-            data.setdefault("days_worked", None)
-            data.setdefault("customer_rate", None)
-            data.setdefault("employee_payout", None)
-            if data.get("daily_other_expense", existing.daily_other_expense) is not None:
-                data.setdefault("other_expense", None)
-        return data
-
-    if days_worked is not None and days_worked >= 0:
-        total_days = days_worked
-    elif "days_worked" in data and data["days_worked"] is not None:
-        total_days = float(data["days_worked"])
-    else:
-        st = data.get("start_time") if "start_time" in data else (existing.start_time if existing else None)
-        et = data.get("end_time") if "end_time" in data else (existing.end_time if existing else None)
-        shift = data.get("shift") if "shift" in data else (existing.shift if existing else ShiftType.FULL_24H)
-        windows = data.get("shift_windows") if "shift_windows" in data else (existing.shift_windows if existing else None)
-        breaks = data.get("duty_breaks") if "duty_breaks" in data else (existing.duty_breaks if existing else None)
-        status_val = data.get("status") if "status" in data else (existing.status if existing else None)
-        total_days = calculate_duty_days(
-            start,
-            end,
-            st,
-            et,
-            shift,
-            breaks,
-            windows,
-            is_handover=(status_val == AssignmentStatus.REPLACED),
-        )
-        if "days_worked" not in data:
-            data["days_worked"] = total_days
-
-    if total_days < 0:
-        return data
-    cdr = data.get("customer_daily_rate", existing_cdr)
-    edr = data.get("employee_daily_rate", existing_edr)
-    doexp = data.get(
-        "daily_other_expense",
-        existing.daily_other_expense if existing else None,
+    """Delegate stored totals calculation to the unified Decimal billing engine."""
+    return derive_assignment_stored_totals(
+        data, start, end, existing_cdr, existing_edr, days_worked, existing
     )
-    contract_amt = data.get(
-        "contract_amount",
-        existing.contract_amount if existing else None,
-    )
-    if cdr is not None:
-        data["customer_rate"] = int(round(cdr * total_days))
-    elif contract_amt is not None and "customer_rate" not in data:
-        data["customer_rate"] = int(contract_amt)
-    if edr is not None:
-        data["employee_payout"] = int(round(edr * total_days))
-    if doexp is not None:
-        data["other_expense"] = int(round(doexp * total_days))
-    return data
 
 
 def _recompute_assignment_totals(asg: Assignment) -> float:
-    """Recompute days_worked, customer_rate, and employee_payout on an Assignment."""
-    if not asg.end_date or asg.end_date < asg.start_date:
-        duty_days = 0.0
-    else:
-        duty_days = calculate_duty_days(
-            asg.start_date,
-            asg.end_date,
-            asg.start_time,
-            asg.end_time,
-            asg.shift,
-            asg.duty_breaks,
-            asg.shift_windows,
-            is_handover=(asg.status == AssignmentStatus.REPLACED),
-        )
-    asg.days_worked = duty_days
-    if asg.customer_daily_rate is not None:
-        asg.customer_rate = int(round(asg.customer_daily_rate * duty_days))
-    if asg.employee_daily_rate is not None:
-        asg.employee_payout = int(round(asg.employee_daily_rate * duty_days))
-    if asg.daily_other_expense is not None:
-        asg.other_expense = int(round(asg.daily_other_expense * duty_days))
-    return duty_days
+    """Delegate stored totals recomputation to the unified Decimal billing engine."""
+    return recompute_assignment_stored_totals(asg)
 
 
 async def _prune_attendance_outside_span(
@@ -780,17 +707,6 @@ async def update_assignment(
     return item_response(AssignmentResponse, doc, "Assignment updated")
 
 
-async def _next_bill_no() -> int:
-    """Atomically allocate the next sequential customer-bill number (001, 002, ...)."""
-    try:
-        from app.database.connection import get_database
-        db = get_database()
-    except Exception:
-        db = Assignment.get_motor_collection().database
-
-    return await next_sequential_bill_no(db, "assignment")
-
-
 @router.post("/{assignment_id}/issue-bill", summary="Allocate this engagement's bill number")
 async def issue_bill(
     assignment_id: str,
@@ -810,11 +726,8 @@ async def issue_bill(
         raise BadRequestException(
             "Bill cannot be generated yet — set an end date or mark the work completed first."
         )
-    if doc.bill_no is None:
-        doc.bill_no = await _next_bill_no()
-        doc.touch()
-        await doc.save()
-    return success_response(data={"bill_no": doc.bill_no, "bill_no_formatted": format_bill_no(doc.bill_no)})
+    bill_no = await issue_assignment_bill_atomic(doc)
+    return success_response(data={"bill_no": bill_no, "bill_no_formatted": format_bill_no(bill_no)})
 
 
 @router.get("/{assignment_id}/bill-pdf", summary="Generate official customer bill PDF for an assignment")
@@ -835,10 +748,7 @@ async def assignment_bill_pdf(
         raise BadRequestException(
             "Work is still ongoing — use General Bill for monthly ongoing billing, or set an end date first."
         )
-    if doc.bill_no is None:
-        doc.bill_no = await _next_bill_no()
-        doc.touch()
-        await doc.save()
+    await issue_assignment_bill_atomic(doc)
 
     cust = await Customer.get(doc.customer_id)
     loc = await Location.get(doc.location_id) if doc.location_id else None
@@ -872,25 +782,18 @@ async def assignment_bill_pdf(
     total_amount = 0
     emp_names = []
     for a in matching:
-        days = a.days_worked if a.days_worked is not None else calculate_duty_days(
-            a.start_date,
-            a.end_date or today_ist(),
-            a.start_time,
-            a.end_time,
-            a.shift,
-            a.duty_breaks,
-            a.shift_windows,
-            is_handover=(a.status == AssignmentStatus.REPLACED),
-        )
-        rate = a.customer_daily_rate or 0
-        if not rate and a.customer_rate and days > 0:
-            rate = int(round(a.customer_rate / days))
-        amt = a.customer_rate if a.customer_rate is not None else int(round(rate * days))
+        eff_end = a.end_date or today_ist()
+        sl = calculate_assignment_period_slice(a, a.start_date, eff_end)
+        if sl is None:
+            continue
+        days = sl["days"]
+        rate = sl["daily_rate"]
+        amt = sl["amount"]
         emp = emp_map.get(a.employee_id)
         e_name = emp.name if emp else a.employee_name
         if e_name and e_name not in emp_names:
             emp_names.append(e_name)
-        total_days = round(total_days + days, 2)
+        total_days = days_round(total_days + days)
         total_amount += amt
         line_items.append(
             {
@@ -994,9 +897,14 @@ async def admin_complete_assignment(
     emp_name = existing.employee_name or "Staff"
 
     if is_postpaid or payload.cash_collected:
-        existing.payment_status = PaymentStatus.PAID
-        existing.payment_received_at = now_utc
-        existing.payment_received_by = payload.received_by or f"Super Admin ({actor_name}) on behalf of {emp_name}"
+        bill_total = int(existing.customer_rate or 0)
+        if amount > 0:
+            if bill_total > 0 and amount < bill_total:
+                existing.payment_status = PaymentStatus.PARTIAL
+            else:
+                existing.payment_status = PaymentStatus.PAID
+            existing.payment_received_at = now_utc
+            existing.payment_received_by = payload.received_by or f"Super Admin ({actor_name}) on behalf of {emp_name}"
         if amount > 0:
             try:
                 from app.models.finance import Payment

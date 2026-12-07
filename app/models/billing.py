@@ -34,4 +34,6 @@ class MonthlyBill(TimestampedDocument):
             [("month", pymongo.ASCENDING)],
             [("employee_id", pymongo.ASCENDING)],
             [("customer_id", pymongo.ASCENDING)],
+            [("customer_id", pymongo.ASCENDING), ("month", pymongo.ASCENDING)],
+            [("bill_no", pymongo.DESCENDING)],
         ]

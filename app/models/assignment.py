@@ -140,4 +140,9 @@ class Assignment(TimestampedDocument):
             [("acceptance_status", pymongo.ASCENDING)],
             [("start_date", pymongo.DESCENDING)],
             [("created_at", pymongo.DESCENDING)],
+            # High-scale billing & roster compound indexes
+            [("status", pymongo.ASCENDING), ("start_date", pymongo.ASCENDING), ("end_date", pymongo.ASCENDING)],
+            [("customer_id", pymongo.ASCENDING), ("status", pymongo.ASCENDING), ("start_date", pymongo.ASCENDING)],
+            [("location_id", pymongo.ASCENDING), ("status", pymongo.ASCENDING), ("start_date", pymongo.DESCENDING)],
+            [("bill_no", pymongo.DESCENDING)],
         ]

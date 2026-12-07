@@ -56,6 +56,8 @@ class Payment(TimestampedDocument):
             [("location_id", pymongo.ASCENDING)],
             [("customer_id", pymongo.ASCENDING)],
             [("assignment_id", pymongo.ASCENDING)],
+            [("monthly_bill_id", pymongo.ASCENDING)],
+            [("customer_id", pymongo.ASCENDING), ("status", pymongo.ASCENDING), ("date", pymongo.DESCENDING)],
             [("status", pymongo.ASCENDING)],
             [("date", pymongo.DESCENDING)],
         ]
