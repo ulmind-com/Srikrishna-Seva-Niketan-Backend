@@ -521,7 +521,32 @@ async def duty_report(
             }
         )
 
+    from decimal import Decimal
+    from app.services.billing_engine import (
+        calculate_assignment_period_slice,
+        money_round,
+    )
+
     duty_expenses = total_expenses
+    # Also compute ongoing elapsed per-duty expenses (end_date=None) so reports can expose them in details
+    ongoing_duty_expenses = 0
+    for a in assignments:
+        daily_exp = getattr(a, "daily_other_expense", None) or 0
+        status_val = str(getattr(a.status, "value", a.status))
+        is_ended = a.end_date is not None or status_val in (
+            AssignmentStatus.COMPLETED.value,
+            AssignmentStatus.REPLACED.value,
+        )
+        if not is_ended and daily_exp > 0:
+            cutoff = min(end, today) if end else today
+            eff_start = max(start, a.start_date) if start else a.start_date
+            if a.start_date <= cutoff and eff_start <= cutoff:
+                sl = calculate_assignment_period_slice(a, eff_start, cutoff)
+                if sl is not None and sl["days"] > 0:
+                    ongoing_duty_expenses += money_round(
+                        Decimal(int(daily_exp)) * Decimal(str(sl["days"]))
+                    )
+
     combined_expenses = duty_expenses + operating_expenses
     net_profit = total_billed - total_staff_payout - combined_expenses
 
@@ -531,6 +556,7 @@ async def duty_report(
             "total_billed": total_billed,
             "total_staff_payout": total_staff_payout,
             "duty_expenses": duty_expenses,
+            "ongoing_duty_expenses": ongoing_duty_expenses,
             "operating_expenses": operating_expenses,
             "operating_expenses_count": len(operating_expenses_items),
             "operating_expenses_by_category": operating_expenses_by_category,

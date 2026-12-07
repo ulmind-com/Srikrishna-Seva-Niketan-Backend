@@ -183,4 +183,54 @@ async def test_expenses_voucher_datewise_reports_and_payments_sync(
     assert len(upi_hist["items"]) == 1
     assert upi_hist["items"][0]["ref_no"] == "EXP-002"
 
+    # 7. Unified expenses summary includes operating vouchers AND assignment duty rows (plus ongoing elapsed duty expenses)
+    all_sources = {it["source"] for it in exp_sum["items"]}
+    assert "operating" in all_sources
+    assert "assignment" in all_sources
+
+    # Create a 2nd employee + ongoing duty starting 2 days ago with ₹50/day expense -> must show in unified expenses!
+    emp2 = Employee(
+        name="Ongoing Exp Nurse",
+        code="EMP-EXP-2",
+        phone="9700066666",
+        category="nurse",
+        daily_rate=300,
+        status=EmployeeStatus.AVAILABLE,
+        verification_status=StaffVerificationStatus.VERIFIED,
+        is_active=True,
+        location_id=loc_id,
+    )
+    await emp2.insert()
+    from app.utils.ist_time import today_ist
+
+    today = today_ist()
+    two_days_ago = today - dt.timedelta(days=2)
+    ongoing_asg = await client.post(
+        "/api/v1/assignments",
+        json={
+            "customer_id": str(cust.id),
+            "employee_id": str(emp2.id),
+            "location_id": loc_id,
+            "shift": "full_24h",
+            "start_date": two_days_ago.isoformat(),
+            "start_time": "08:00",
+            "customer_daily_rate": 500,
+            "employee_daily_rate": 300,
+            "daily_other_expense": 50,
+        },
+        headers=auth_headers,
+    )
+    assert ongoing_asg.status_code == 201, ongoing_asg.text
+
+    wide_end = max(today + dt.timedelta(days=20), dt.date(2026, 12, 31))
+    wide_start = min(two_days_ago - dt.timedelta(days=5), dt.date(2026, 11, 1))
+    wide_sum = (
+        await client.get(
+            f"/api/v1/expenses/summary?start_date={wide_start.isoformat()}&end_date={wide_end.isoformat()}&location_id={loc_id}",
+            headers=auth_headers,
+        )
+    ).json()["data"]
+    assert wide_sum["summary"]["ongoing_duty_expense_total"] >= 100
+    assert any(it.get("source") == "assignment_ongoing" for it in wide_sum["items"])
+
     await client.delete(f"/api/v1/locations/{loc_id}", headers=auth_headers)

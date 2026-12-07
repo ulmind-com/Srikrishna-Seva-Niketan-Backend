@@ -749,37 +749,164 @@ async def compute_expense_ledger(
             }
         )
 
-    # Also collect per-assignment duty expenses in the same range (when not filtering to a specific operating mode)
+    # Collect ALL overlapping per-assignment duty expenses (both closed/replaced AND ongoing)
+    from decimal import Decimal
+    from app.services.billing_engine import (
+        calculate_assignment_period_slice,
+        compute_assignment_financials_exact,
+        money_round,
+    )
+
     duty_expenses: List[Dict[str, Any]] = []
     duty_expense_total = 0
-    if not category or category in ("all", "engagement expense"):
+    ongoing_duty_expense_total = 0
+    today = today_ist()
+    if not category or category in ("all", "engagement expense", "duty expense"):
         asg_q: Dict[str, Any] = {
             **(scope or {}),
             "status": {"$ne": AssignmentStatus.CANCELLED.value},
         }
-        if date_rng:
-            asg_q["start_date"] = date_rng
+        if start and end:
+            asg_q["start_date"] = {"$lte": dt.datetime.combine(end, dt.time.max)}
+            asg_q["$or"] = [
+                {"end_date": None},
+                {"end_date": {"$gte": dt.datetime.combine(start, dt.time.min)}},
+            ]
+        elif start:
+            asg_q["$or"] = [
+                {"end_date": None},
+                {"end_date": {"$gte": dt.datetime.combine(start, dt.time.min)}},
+            ]
+        elif end:
+            asg_q["start_date"] = {"$lte": dt.datetime.combine(end, dt.time.max)}
+
         if employee_id and employee_id != "all":
             asg_q["employee_id"] = employee_id
-        today = today_ist()
+
         for a in await Assignment.find(asg_q).sort("-start_date").to_list():
-            _, _, _, exp_amt, is_ended = compute_assignment_financials(a, today)
-            if not is_ended or exp_amt <= 0:
+            daily_exp = getattr(a, "daily_other_expense", None) or 0
+            raw_other = getattr(a, "other_expense", None) or 0
+            if daily_exp <= 0 and raw_other <= 0:
                 continue
-            if q and q not in f"{a.customer_name} {a.employee_name}".lower():
+
+            status_val = str(getattr(a.status, "value", a.status))
+            is_ended = a.end_date is not None or status_val in (
+                AssignmentStatus.COMPLETED.value,
+                AssignmentStatus.REPLACED.value,
+            )
+
+            eff_days = 0.0
+            exp_amt = 0
+            is_ongoing = False
+            row_start = a.start_date
+            row_end = a.end_date
+
+            if is_ended:
+                if start and end:
+                    sl = calculate_assignment_period_slice(a, start, end)
+                    if sl is None:
+                        continue
+                    eff_days = float(sl["days"])
+                    row_start = sl["row_start"]
+                    row_end = sl["row_end"]
+                    if daily_exp > 0:
+                        exp_amt = money_round(Decimal(int(daily_exp)) * Decimal(str(eff_days)))
+                    elif raw_other > 0:
+                        full_days, _, _, full_exp, _ = compute_assignment_financials_exact(a, today)
+                        if not sl["clipped_start"] and not sl["clipped_end"]:
+                            exp_amt = full_exp
+                        elif full_days > 0:
+                            exp_amt = money_round(Decimal(int(full_exp)) * Decimal(str(eff_days)) / Decimal(str(full_days)))
+                else:
+                    eff_days, _, _, exp_amt, _ = compute_assignment_financials_exact(a, today)
+            else:
+                # Ongoing engagement: calculate elapsed days up to today (capped by end date)
+                is_ongoing = True
+                cutoff = min(end, today) if end else today
+                eff_start = max(start, a.start_date) if start else a.start_date
+                if a.start_date <= cutoff and eff_start <= cutoff and daily_exp > 0:
+                    sl = calculate_assignment_period_slice(a, eff_start, cutoff)
+                    if sl is not None and sl["days"] > 0:
+                        eff_days = float(sl["days"])
+                        row_start = sl["row_start"]
+                        row_end = cutoff
+                        exp_amt = money_round(Decimal(int(daily_exp)) * Decimal(str(eff_days)))
+                if exp_amt <= 0 and raw_other > 0:
+                    exp_amt = int(raw_other)
+                if exp_amt <= 0 and daily_exp > 0:
+                    # Scheduled future ongoing duty with daily expense configured — show rate info with 0 accrued yet
+                    row_end = None
+
+            if exp_amt <= 0 and not is_ongoing:
                 continue
-            d_iso = _iso_date(a.start_date) or ""
-            duty_expense_total += exp_amt
+
+            if q and q not in f"{a.customer_name} {a.employee_name} duty expense".lower():
+                continue
+
+            d_iso = _iso_date(row_start) or ""
+            source_kind = "assignment_ongoing" if is_ongoing else "assignment"
+            if is_ongoing:
+                ongoing_duty_expense_total += exp_amt
+            else:
+                duty_expense_total += exp_amt
+
+            vno_label = f"#{format_bill_no(a.bill_no)}" if a.bill_no else ("ONGOING" if is_ongoing else "DUTY")
+            cat_text = "Duty Expense (Ongoing)" if is_ongoing else "Duty Expense"
+            rate_note = (
+                f"₹{daily_exp}/day × {eff_days:g}d"
+                if daily_exp > 0 and eff_days > 0
+                else (f"₹{daily_exp}/day (Ongoing)" if daily_exp > 0 else "Assignment Expense")
+            )
+            span_txt = (
+                f"{row_start.strftime('%d/%m/%Y')} → {row_end.strftime('%d/%m/%Y') if row_end else 'Ongoing'}"
+            )
+            note_txt = f"{span_txt} · {rate_note}"
+
             duty_expenses.append(
                 {
                     "assignment_id": str(a.id),
                     "date": d_iso,
+                    "end_date": _iso_date(row_end),
                     "customer_name": a.customer_name,
+                    "employee_id": a.employee_id,
                     "employee_name": a.employee_name,
+                    "location_id": a.location_id,
                     "location_name": loc_map.get(a.location_id, "Branch"),
+                    "days": eff_days,
+                    "daily_rate": daily_exp,
                     "amount": exp_amt,
+                    "is_ongoing": is_ongoing,
+                    "voucher_no": vno_label,
+                    "note": note_txt,
                 }
             )
+
+            # Append directly to unified items so Payments & Receipts -> Expenses & Expenses page show all rows!
+            items.append(
+                {
+                    "id": f"asg-{str(a.id)}",
+                    "assignment_id": str(a.id),
+                    "source": source_kind,
+                    "voucher_no": vno_label,
+                    "category": cat_text,
+                    "amount": exp_amt,
+                    "date": d_iso,
+                    "mode": "duty",
+                    "transaction_id": None,
+                    "employee_id": a.employee_id,
+                    "employee_name": f"{a.employee_name} → {a.customer_name}",
+                    "customer_name": a.customer_name,
+                    "paid_by": None,
+                    "location_id": a.location_id,
+                    "location_name": loc_map.get(a.location_id, "Branch"),
+                    "note": note_txt,
+                    "days": eff_days,
+                    "daily_rate": daily_exp,
+                    "is_ongoing": is_ongoing,
+                    "created_at": a.created_at.isoformat() if a.created_at else None,
+                }
+            )
+
             day_entry = daily_map.get(d_iso)
             if day_entry is None:
                 day_entry = {"date": d_iso, "operating_amount": 0, "duty_amount": 0, "total_amount": 0, "count": 0, "items": []}
@@ -790,27 +917,33 @@ async def compute_expense_ledger(
             day_entry["items"].append(
                 {
                     "id": str(a.id),
-                    "voucher_no": "DUTY",
-                    "category": f"Duty Exp ({a.customer_name})",
+                    "voucher_no": vno_label,
+                    "category": f"{cat_text} ({a.customer_name})",
                     "employee_name": a.employee_name,
                     "amount": exp_amt,
-                    "note": "Per-assignment expense",
-                    "source": "assignment",
+                    "note": note_txt,
+                    "source": source_kind,
                 }
             )
 
-    operating_total = sum(r["amount"] for r in items)
+    operating_total = sum(r["amount"] for r in items if r.get("source", "operating") == "operating")
+    for r in items:
+        r.setdefault("source", "operating")
+    items.sort(key=lambda r: (r.get("date") or "", r.get("created_at") or ""), reverse=True)
     daily_breakdown = sorted(daily_map.values(), key=lambda d: d["date"], reverse=True)
     sorted_cats = dict(sorted(by_category.items(), key=lambda kv: kv[1], reverse=True))
     if duty_expense_total > 0:
         sorted_cats["engagement expense"] = duty_expense_total
+    if ongoing_duty_expense_total > 0:
+        sorted_cats["ongoing duty expense"] = ongoing_duty_expense_total
 
     return {
         "summary": {
             "operating_total": operating_total,
             "duty_expense_total": duty_expense_total,
-            "combined_total": operating_total + duty_expense_total,
-            "count": len(items),
+            "ongoing_duty_expense_total": ongoing_duty_expense_total,
+            "combined_total": operating_total + duty_expense_total + ongoing_duty_expense_total,
+            "count": len([r for r in items if r.get("source") == "operating"]),
             "duty_count": len(duty_expenses),
             "by_category": sorted_cats,
         },

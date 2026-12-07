@@ -1370,11 +1370,12 @@ async def render_expense_statement_pdf(
         Spacer(1, 3 * mm),
     ]
 
+    duty_all = int(s.get("duty_expense_total", 0) or 0) + int(s.get("ongoing_duty_expense_total", 0) or 0)
     kpi_rows = [
         [_p("Operating Expenses", st["th_c"]), _p("Assignment Duty Exp.", st["th_c"]), _p("Combined Total Expenses", st["th_c"])],
         [
             _p(format_inr(s.get("operating_total", 0)), st["center_bold"]),
-            _p(format_inr(s.get("duty_expense_total", 0)), st["center_bold"]),
+            _p(format_inr(duty_all), st["center_bold"]),
             _p(format_inr(s.get("combined_total", 0)), st["center_bold"]),
         ],
     ]
@@ -1684,11 +1685,12 @@ async def render_expense_statement_pdf(
         Spacer(1, 3 * mm),
     ]
 
+    duty_all = int(s.get("duty_expense_total", 0) or 0) + int(s.get("ongoing_duty_expense_total", 0) or 0)
     kpi_rows = [
         [_p("Operating Expenses", st["th_c"]), _p("Assignment Duty Exp.", st["th_c"]), _p("Combined Total Expenses", st["th_c"])],
         [
             _p(format_inr(s.get("operating_total", 0)), st["center_bold"]),
-            _p(format_inr(s.get("duty_expense_total", 0)), st["center_bold"]),
+            _p(format_inr(duty_all), st["center_bold"]),
             _p(format_inr(s.get("combined_total", 0)), st["center_bold"]),
         ],
     ]
