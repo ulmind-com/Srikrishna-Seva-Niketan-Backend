@@ -8,7 +8,7 @@ import string
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.api.helpers import item_response, paginated_response, sync_identity_documents
 from app.core.exceptions import BadRequestException
@@ -133,9 +133,11 @@ async def list_employees(
 
 @router.get("/options", summary="Get dynamic employee form & filter options")
 async def employee_options(
+    response: Response,
     actor: ActorContext = Depends(require_permission("employees", "view")),
 ) -> dict:
     """Serve all dropdown/select options from backend (no frontend hardcoding)."""
+    response.headers["Cache-Control"] = "private, max-age=300, stale-while-revalidate=600"
     return success_response(data=get_employee_form_options())
 
 

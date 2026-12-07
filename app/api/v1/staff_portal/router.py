@@ -189,10 +189,11 @@ async def _assert_branch_exists(location_id: str) -> Location:
 
 
 @router.get("/branches", summary="List branches for the signup form")
-async def list_branches() -> dict:
+async def list_branches(response: Response) -> dict:
     """Public, unauthenticated branch list used by registration & public forms.
     Returns real-time active branches ordered by order.
     """
+    response.headers["Cache-Control"] = "public, max-age=120, stale-while-revalidate=300"
     branches = await Location.find({"is_active": True}).sort("order").to_list()
     data = [
         {
@@ -207,10 +208,11 @@ async def list_branches() -> dict:
 
 
 @router.get("/options", summary="Public staff onboarding dropdown options")
-async def list_staff_portal_options() -> dict:
+async def list_staff_portal_options(response: Response) -> dict:
     """Serve categories, genders, and ID proof types dynamically from backend."""
     from app.api.v1.employees.router import get_employee_form_options
 
+    response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=600"
     return success_response(data=get_employee_form_options())
 
 

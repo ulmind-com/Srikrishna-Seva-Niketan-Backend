@@ -8,6 +8,7 @@ import datetime as dt
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from slowapi.middleware import SlowAPIMiddleware
 
@@ -85,6 +86,7 @@ def create_app() -> FastAPI:
     app.state.limiter = limiter
 
     # ---- Middleware (order matters: last added runs first) ----
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(SlowAPIMiddleware)
     app.add_middleware(RequestContextMiddleware)
