@@ -24,12 +24,13 @@ from app.models.notification import Notification
 from app.models.push_subscription import PushSubscription
 from app.models.user import User
 from app.services.dashboard_service import invalidate_dashboard_cache
-from app.utils.bill_number import sync_all_counters
+from app.utils.bill_number import prune_orphan_monthly_bills, sync_all_counters
 
 
 async def _sync_counters() -> None:
     try:
         db = MonthlyBill.get_motor_collection().database
+        await prune_orphan_monthly_bills(db)
         await sync_all_counters(db)
     except Exception:
         pass

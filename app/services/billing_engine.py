@@ -33,10 +33,13 @@ from app.models.enums import AssignmentStatus, PaymentStatus, ShiftType
 from app.models.finance import Payment
 from app.models.location import Location
 from app.utils.bill_number import (
+    _get_lock,
+    compact_monthly_bills_per_period,
     ensure_clean_monthly_bill_sequence,
     format_bill_no,
     next_sequential_bill_no,
     prune_orphan_monthly_bills,
+    rollback_period_unused_seq,
     rollback_unused_seq,
     sync_all_counters,
 )
@@ -382,6 +385,10 @@ async def compute_customer_bills(
         {"end_date": {"$gte": m_start_dt}},
     ]
 
+    db = MonthlyBill.get_motor_collection().database
+    if run_sequence_check:
+        await ensure_clean_monthly_bill_sequence(db)
+
     assignments = await Assignment.find(filters).to_list()
     if not assignments:
         return []
@@ -407,14 +414,11 @@ async def compute_customer_bills(
     }
     locations = {str(loc.id): loc for loc in await Location.find({}).to_list()}
 
-    db = MonthlyBill.get_motor_collection().database
-    if run_sequence_check:
-        await ensure_clean_monthly_bill_sequence(db)
-
     # Query ONLY MonthlyBill & Payment docs belonging to customers present in this result set.
     cust_list = list(cust_ids)
     issued_docs = await MonthlyBill.find({"customer_id": {"$in": cust_list}}).to_list()
     issued = {mb.key: mb for mb in issued_docs}
+    issued_by_cm = {(mb.customer_id, mb.month): mb for mb in issued_docs}
 
     cust_payments = await Payment.find(
         {"customer_id": {"$in": cust_list}, "status": {"$ne": PaymentStatus.PENDING.value}}
@@ -531,7 +535,7 @@ async def compute_customer_bills(
         elif len(g["employee_names"]) > 1:
             g["employee_code"] = f"{len(g['employee_names'])} Staff"
 
-        mb = issued.get(g["key"])
+        mb = issued.get(g["key"]) or issued_by_cm.get((g["customer_id"], period_key))
         if not mb:
             for li in g["line_items"]:
                 legacy_mb = issued.get(f"{li['employee_id']}:{g['customer_id']}:{period_key}")
@@ -587,48 +591,71 @@ async def issue_monthly_bill_atomic(
     period_key: str,
     employee_id: Optional[str] = None,
 ) -> Tuple[int, str]:
-    """Concurrency-safe idempotent bill allocation for ``MonthlyBill``.
+    """Concurrency-safe idempotent bill allocation for ``MonthlyBill`` scoped by ``period_key``.
 
-    Never burns a bill number on concurrent requests to the same customer+period.
+    Never burns a bill number on concurrent requests to the same customer+period and
+    allocates contiguous 1-based numbers (001, 002, ...) independently per period.
     """
     key = f"{customer_id}:{period_key}"
-    existing = await MonthlyBill.find_one({"key": key})
-    if existing is None and employee_id:
-        existing = await MonthlyBill.find_one(
-            {"key": f"{employee_id}:{customer_id}:{period_key}"}
-        )
-    if existing is not None:
-        if (
-            existing.total_days != group.get("total_days")
-            or existing.total_amount != group.get("total_amount")
-        ):
-            existing.total_days = group.get("total_days")
-            existing.total_amount = group.get("total_amount")
-            existing.touch()
-            await existing.save()
-        return existing.bill_no, format_bill_no(existing.bill_no) or str(existing.bill_no)
-
     db = MonthlyBill.get_motor_collection().database
-    bill_no = await next_sequential_bill_no(db, "monthly")
-    mb = MonthlyBill(
-        key=key,
-        employee_id=employee_id or group.get("employee_id") or "multiple",
-        customer_id=customer_id,
-        location_id=group.get("location_id"),
-        month=period_key,
-        bill_no=bill_no,
-        total_days=group.get("total_days"),
-        total_amount=group.get("total_amount"),
-    )
-    try:
-        await mb.insert()
+    async with _get_lock(f"mb_issue:{period_key}"):
+        existing = await MonthlyBill.find_one({"key": key})
+        if existing is None:
+            existing = await MonthlyBill.find_one(
+                {"customer_id": customer_id, "month": period_key}
+            )
+        if existing is None and employee_id:
+            existing = await MonthlyBill.find_one(
+                {"key": f"{employee_id}:{customer_id}:{period_key}"}
+            )
+        if existing is not None:
+            if (
+                existing.total_days != group.get("total_days")
+                or existing.total_amount != group.get("total_amount")
+            ):
+                existing.total_days = group.get("total_days")
+                existing.total_amount = group.get("total_amount")
+                existing.touch()
+                await existing.save()
+            return existing.bill_no, format_bill_no(existing.bill_no) or str(existing.bill_no)
+
+        bill_no = await next_sequential_bill_no(db, "monthly", period_key=period_key)
+        mb = MonthlyBill(
+            key=key,
+            employee_id=employee_id or group.get("employee_id") or "multiple",
+            customer_id=customer_id,
+            location_id=group.get("location_id"),
+            month=period_key,
+            bill_no=bill_no,
+            total_days=group.get("total_days"),
+            total_amount=group.get("total_amount"),
+        )
+        try:
+            await mb.insert()
+        except DuplicateKeyError:
+            await rollback_period_unused_seq(db, period_key, bill_no)
+            winner = await MonthlyBill.find_one({"key": key}) or await MonthlyBill.find_one(
+                {"customer_id": customer_id, "month": period_key}
+            )
+            if winner is None:
+                raise
+            return winner.bill_no, format_bill_no(winner.bill_no) or str(winner.bill_no)
+
+        # Cross-worker safety: if two processes allocated the same bill_no in the same period,
+        # only the earliest insert keeps it and the second allocates the next contiguous number.
+        dups = (
+            await MonthlyBill.find({"month": period_key, "bill_no": bill_no})
+            .sort([("_id", 1)])
+            .to_list()
+        )
+        if len(dups) > 1 and dups[0].id != mb.id:
+            new_no = await next_sequential_bill_no(db, "monthly", period_key=period_key)
+            mb.bill_no = new_no
+            mb.touch()
+            await mb.save()
+            bill_no = new_no
+
         return bill_no, format_bill_no(bill_no) or str(bill_no)
-    except DuplicateKeyError:
-        await rollback_unused_seq(db, "monthly", bill_no)
-        winner = await MonthlyBill.find_one({"key": key})
-        if winner is None:
-            raise
-        return winner.bill_no, format_bill_no(winner.bill_no) or str(winner.bill_no)
 
 
 async def issue_assignment_bill_atomic(doc: Assignment) -> int:
@@ -711,6 +738,7 @@ async def audit_billing_integrity(db, fix: bool = False) -> dict:
 
     orphan_pruned = await prune_orphan_monthly_bills(db) if fix else 0
     if fix:
+        await compact_monthly_bills_per_period(db)
         await sync_all_counters(db)
 
     return {

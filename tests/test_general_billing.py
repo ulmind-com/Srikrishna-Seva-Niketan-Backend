@@ -165,7 +165,7 @@ async def test_general_bill_ongoing_and_consolidated_and_dynamic_bill_no(
     assert issue1.json()["data"]["bill_no_formatted"] == "001"
 
     # 3. Same ongoing duty queried for NEXT month (Jan 2027: 01/01/2027 to 31/01/2027):
-    # Staff Three is still ongoing -> must appear for 31 days in Jan 2027, and get next bill #002!
+    # Staff Three is still ongoing -> must appear for 31 days in Jan 2027, and start cleanly at #001 for Jan 2027!
     jan_res = await client.get(
         "/api/v1/billing/monthly?month=2027-01&start_date=2027-01-01&end_date=2027-01-31",
         headers=auth_headers,
@@ -187,8 +187,8 @@ async def test_general_bill_ongoing_and_consolidated_and_dynamic_bill_no(
         headers=auth_headers,
     )
     assert issue2.status_code == 200, issue2.text
-    assert issue2.json()["data"]["bill_no"] == 2
-    assert issue2.json()["data"]["bill_no_formatted"] == "002"
+    assert issue2.json()["data"]["bill_no"] == 1
+    assert issue2.json()["data"]["bill_no_formatted"] == "001"
 
     # 4. Delete the branch (cascade delete) -> must wipe all bills and reset counter so a new branch starts at 001 again!
     del_res = await client.delete(f"/api/v1/locations/{loc_id}", headers=auth_headers)
@@ -311,3 +311,119 @@ async def test_orphan_and_gapped_monthly_bills_compact_to_001(
     assert bills[0]["customer_address"] == "Daulatpur, Word no 15"
 
     await client.delete(f"/api/v1/locations/{str(loc.id)}", headers=auth_headers)
+
+
+@pytest.mark.asyncio
+async def test_per_period_contiguous_sequence_no_cross_period_leaks_and_stale_reset(
+    client: AsyncClient, auth_headers: dict
+):
+    """Exact reproduction & regression guard for 002 / 004 skipping bug."""
+    await MonthlyBill.find({}).delete()
+    db = MonthlyBill.get_motor_collection().database
+    await db["counters"].delete_many({})
+
+    loc = Location(name="Arambagh Seq", code="AR-SEQ", city="Arambagh", is_active=True)
+    await loc.insert()
+    loc_id = str(loc.id)
+
+    c1 = Customer(name="Aviram Pal", code="C-SEQ-1", phone="9000100001", location_id=loc_id)
+    c2 = Customer(name="Tamal Roy", code="C-SEQ-2", phone="9000100002", location_id=loc_id)
+    c3 = Customer(name="Third Client", code="C-SEQ-3", phone="9000100003", location_id=loc_id)
+    await c1.insert()
+    await c2.insert()
+    await c3.insert()
+
+    e1 = Employee(
+        name="Nurse Seq",
+        code="E-SEQ-1",
+        phone="9100100001",
+        category="nurse",
+        daily_rate=300,
+        verification_status=StaffVerificationStatus.VERIFIED,
+        is_active=True,
+        location_id=loc_id,
+    )
+    await e1.insert()
+
+    for cust_obj, s_date in (
+        (c1, dt.date(2026, 11, 20)),
+        (c2, dt.date(2026, 12, 1)),
+        (c3, dt.date(2026, 12, 5)),
+    ):
+        await Assignment(
+            customer_id=str(cust_obj.id),
+            customer_name=cust_obj.name,
+            employee_id=str(e1.id),
+            employee_name=e1.name,
+            location_id=loc_id,
+            place_type=AssignmentPlace.HOME,
+            shift=ShiftType.FULL_24H,
+            start_time="08:00",
+            start_date=s_date,
+            end_date=None,
+            status=AssignmentStatus.ACTIVE,
+            customer_daily_rate=400,
+            employee_daily_rate=300,
+        ).insert()
+
+    # 1. Issuing/viewing Nov 2026 or custom range 1/11-31/12 must NOT affect Dec 2026!
+    nov_c1 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={"month": "2026-11", "start_date": "2026-11-01", "end_date": "2026-11-30", "customer_id": str(c1.id)},
+        headers=auth_headers,
+    )
+    assert nov_c1.json()["data"]["bill_no_formatted"] == "001"
+
+    custom_c1 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={"month": "2026-11", "start_date": "2026-11-01", "end_date": "2026-12-31", "customer_id": str(c1.id)},
+        headers=auth_headers,
+    )
+    assert custom_c1.json()["data"]["bill_no_formatted"] == "001"
+
+    # Now in Dec 2026: 1st client -> 001, 2nd client -> 002, 3rd client -> 003!
+    dec_c1 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={"month": "2026-12", "start_date": "2026-12-01", "end_date": "2026-12-31", "customer_id": str(c1.id)},
+        headers=auth_headers,
+    )
+    assert dec_c1.json()["data"]["bill_no_formatted"] == "001"
+
+    dec_c2 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={"month": "2026-12", "start_date": "2026-12-01", "end_date": "2026-12-31", "customer_id": str(c2.id)},
+        headers=auth_headers,
+    )
+    assert dec_c2.json()["data"]["bill_no_formatted"] == "002"
+
+    # Simulate deleting #001 (customer 1) -> next client reclaims gap #001, not #003!
+    del_c1 = await client.delete(f"/api/v1/customers/{str(c1.id)}", headers=auth_headers)
+    assert del_c1.status_code == 200
+    dec_c3 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={"month": "2026-12", "start_date": "2026-12-01", "end_date": "2026-12-31", "customer_id": str(c3.id)},
+        headers=auth_headers,
+    )
+    assert dec_c3.json()["data"]["bill_no_formatted"] == "001"
+
+    # Wipe Dec 2026 bills AND leave a bogus high stale counter -> issuing must still start at 001 -> 002!
+    await MonthlyBill.find({"month": "2026-12"}).delete()
+    await db["counters"].update_one(
+        {"_id": "monthly_bill_period:2026-12"},
+        {"$set": {"seq": 99}},
+        upsert=True,
+    )
+    fresh_c2 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={"month": "2026-12", "start_date": "2026-12-01", "end_date": "2026-12-31", "customer_id": str(c2.id)},
+        headers=auth_headers,
+    )
+    assert fresh_c2.json()["data"]["bill_no_formatted"] == "001"
+    fresh_c3 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={"month": "2026-12", "start_date": "2026-12-01", "end_date": "2026-12-31", "customer_id": str(c3.id)},
+        headers=auth_headers,
+    )
+    assert fresh_c3.json()["data"]["bill_no_formatted"] == "002"
+
+    await client.delete(f"/api/v1/locations/{loc_id}", headers=auth_headers)
