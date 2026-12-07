@@ -1365,7 +1365,7 @@ async def delete_assignment(
 
     from app.services.cascade_delete import cascade_delete_assignment
 
-    await cascade_delete_assignment(assignment_id, existing.employee_id)
+    await cascade_delete_assignment(assignment_id, existing.employee_id, existing.customer_id)
     return success_response(message="Assignment deleted and records cleaned up")
 
 

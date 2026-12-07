@@ -70,29 +70,52 @@ def _daily_rate(a: Assignment) -> int:
     return 0
 
 
+def _resolve_period(
+    month: Optional[str] = None,
+    start_date: Optional[dt.date] = None,
+    end_date: Optional[dt.date] = None,
+) -> tuple[dt.date, dt.date, str, str]:
+    """Resolve (start_date, end_date, display_label, stable_period_key)."""
+    if start_date and end_date:
+        if end_date < start_date:
+            raise BadRequestException("End date cannot be earlier than start date")
+        ym = f"{start_date.year:04d}-{start_date.month:02d}"
+        m_first, m_last = _month_bounds(ym)
+        if start_date == m_first and end_date == m_last:
+            return start_date, end_date, ym, ym
+        span_key = f"{start_date.isoformat()}_{end_date.isoformat()}"
+        return start_date, end_date, f"{start_date.isoformat()} to {end_date.isoformat()}", span_key
+    if month:
+        m_start, m_end = _month_bounds(month)
+        return m_start, m_end, month, month
+    today = today_ist()
+    ym = f"{today.year:04d}-{today.month:02d}"
+    m_start, m_end = _month_bounds(ym)
+    return m_start, m_end, ym, ym
+
+
 async def _compute_bills(
     actor: ActorContext,
     start_date: dt.date,
     end_date: dt.date,
     location_id: Optional[str] = None,
     customer_id: Optional[str] = None,
-    month_label: Optional[str] = None,
+    period_key: Optional[str] = None,
 ) -> list[dict]:
-    """Group date-range-overlapping assignments by customer into statement bills."""
+    """Group date-range-overlapping assignments (both ended and ongoing) by customer into one consolidated bill."""
     m_start_dt = dt.datetime.combine(start_date, dt.time.min)
     m_end_dt = dt.datetime.combine(end_date, dt.time.max)
 
     filters: dict = actor.scope_filter()
-    # Only include assignments whose work has ended (end_date set or completed/replaced; exclude ongoing/cancelled).
-    filters["status"] = {"$ne": "cancelled"}
+    filters["status"] = {"$ne": AssignmentStatus.CANCELLED.value}
     if location_id and actor.can_access_location(location_id):
         filters["location_id"] = location_id
     if customer_id:
         filters["customer_id"] = customer_id
     filters["start_date"] = {"$lte": m_end_dt}
     filters["$or"] = [
-        {"end_date": {"$ne": None, "$gte": m_start_dt}},
-        {"status": {"$in": [AssignmentStatus.COMPLETED.value, AssignmentStatus.REPLACED.value]}},
+        {"end_date": None},
+        {"end_date": {"$gte": m_start_dt}},
     ]
 
     assignments = await Assignment.find(filters).to_list()
@@ -119,7 +142,7 @@ async def _compute_bills(
     }
     locations = {str(loc.id): loc for loc in await Location.find({}).to_list()}
 
-    period_key = month_label or f"{start_date.isoformat()}_{end_date.isoformat()}"
+    eff_period_key = period_key or f"{start_date.isoformat()}_{end_date.isoformat()}"
     issued = {mb.key: mb for mb in await MonthlyBill.find({}).to_list()}
 
     from app.models.finance import Payment
@@ -127,17 +150,18 @@ async def _compute_bills(
         {"status": {"$ne": "pending"}}
     ).to_list()
     paid_by_asg: dict[str, int] = {}
+    paid_by_mb: dict[str, int] = {}
     for p in all_paid_rows:
         if p.assignment_id:
             paid_by_asg[p.assignment_id] = paid_by_asg.get(p.assignment_id, 0) + p.amount
+        if getattr(p, "monthly_bill_id", None):
+            paid_by_mb[p.monthly_bill_id] = paid_by_mb.get(p.monthly_bill_id, 0) + p.amount
 
     # Group by customer so one customer receives ONE consolidated bill,
-    # even when duty was split across multiple staff members (e.g. replacement).
+    # even when duty was split across multiple staff members or replacements,
+    # and include ongoing duties billed for the selected date range.
     groups: dict[str, dict] = {}
     for a in assignments:
-        # Do not generate a bill for ongoing duties whose work hasn't finished yet.
-        if a.end_date is None and a.status not in (AssignmentStatus.COMPLETED, AssignmentStatus.REPLACED):
-            continue
         clipped_start = a.start_date < start_date
         clipped_end = a.end_date is None or a.end_date > end_date
         row_start = max(a.start_date, start_date)
@@ -153,6 +177,9 @@ async def _compute_bills(
         if a.shift == ShiftType.FULL_24H:
             row_st = None if (clipped_start and clipped_end) else a.start_time
             row_et = None if clipped_end else a.end_time
+        elif a.shift == ShiftType.NIGHT and clipped_end:
+            row_st = a.start_time
+            row_et = None
         else:
             row_st = a.start_time
             row_et = a.end_time
@@ -183,9 +210,9 @@ async def _compute_bills(
         g = groups.get(cust_id)
         if g is None:
             cust = customers.get(a.customer_id)
-            loc = locations.get(a.location_id)
+            loc = locations.get(a.location_id) or (locations.get(cust.location_id) if cust else None)
             g = {
-                "key": f"{a.customer_id}:{period_key}",
+                "key": f"{a.customer_id}:{eff_period_key}",
                 "customer_id": a.customer_id,
                 "customer_name": cust.name if cust else a.customer_name,
                 "customer_phone": cust.phone if cust else None,
@@ -193,9 +220,9 @@ async def _compute_bills(
                 "customer_address": (cust.address if cust else None) or a.address,
                 "location_id": a.location_id,
                 "location_name": loc.name if loc else None,
-                "branch_phone": loc.phone if loc else "9239701265",
-                "branch_city": loc.city if loc else "Arambagh",
-                "branch_pincode": loc.pincode if loc else "712601",
+                "branch_phone": loc.phone if loc else None,
+                "branch_city": loc.city if loc else None,
+                "branch_pincode": loc.pincode if loc else None,
                 "start_date": start_date.isoformat(),
                 "end_date": end_date.isoformat(),
                 "employee_id": a.employee_id,
@@ -205,6 +232,7 @@ async def _compute_bills(
                 "line_items": [],
                 "total_days": 0.0,
                 "total_amount": 0,
+                "bill_no": None,
             }
             groups[cust_id] = g
 
@@ -224,7 +252,7 @@ async def _compute_bills(
                 "to": row_end.isoformat(),
                 "from_time": row_st or a.start_time,
                 "to_time": None if clipped_end else (row_et or a.end_time),
-                "is_ongoing": not bool(a.end_date),
+                "is_ongoing": a.end_date is None and a.status in (AssignmentStatus.ACTIVE, AssignmentStatus.SCHEDULED),
                 "shift": a.shift.value,
                 "shift_label": _format_shift(a.shift, a.start_time, a.end_time, a.shift_windows),
                 "start_time": a.start_time,
@@ -233,7 +261,6 @@ async def _compute_bills(
                 "days": days,
                 "daily_rate": rate,
                 "amount": amount,
-                "bill_no": a.bill_no,
                 "is_replacement": a.is_replacement,
                 "replacement_reason": a.replacement_reason,
                 "replacement_for_employee_name": a.replacement_for_employee_name,
@@ -255,23 +282,20 @@ async def _compute_bills(
         elif len(g["employee_names"]) > 1:
             g["employee_code"] = f"{len(g['employee_names'])} Staff"
 
-        # Check if bill number already allocated
+        # Match issued MonthlyBill solely by customer + period (never copy unrelated assignment bill_no)
         mb = issued.get(g["key"])
-        if not mb and month_label:
-            mb = issued.get(f"{g['customer_id']}:{month_label}")
         if not mb:
             for li in g["line_items"]:
-                if month_label:
-                    mb = issued.get(f"{li['employee_id']}:{g['customer_id']}:{month_label}")
-                if not mb and li.get("bill_no"):
-                    g["bill_no"] = li["bill_no"]
+                legacy_mb = issued.get(f"{li['employee_id']}:{g['customer_id']}:{eff_period_key}")
+                if legacy_mb:
+                    mb = legacy_mb
                     break
         if mb:
             g["bill_no"] = mb.bill_no
         g["bill_no_formatted"] = format_bill_no(g.get("bill_no"))
         paid_total = sum(
             paid_by_asg.get(li["assignment_id"], 0) for li in g["line_items"]
-        )
+        ) + (paid_by_mb.get(str(mb.id), 0) if mb else 0)
         g["paid_amount"] = paid_total
         g["outstanding_amount"] = max(0, g["total_amount"] - paid_total)
         if paid_total >= g["total_amount"] and g["total_amount"] > 0:
@@ -295,34 +319,8 @@ async def monthly_bills(
     customer_id: Optional[str] = Query(None),
     actor: ActorContext = Depends(require_permission("assignments", "view")),
 ) -> dict:
-    if start_date and end_date:
-        if end_date < start_date:
-            raise BadRequestException("End date cannot be earlier than start date")
-        m_start = start_date
-        m_end = end_date
-        label = month or f"{start_date.isoformat()} to {end_date.isoformat()}"
-    elif month:
-        m_start, m_end = _month_bounds(month)
-        label = month
-    else:
-        today = today_ist()
-        month = f"{today.year:04d}-{today.month:02d}"
-        m_start, m_end = _month_bounds(month)
-        label = month
-
-    # Ensure legacy >=1000 bill numbers (if any exist in DB before v2 migration) are cleared before read
-    try:
-        from app.database.connection import get_database
-        _db = get_database()
-    except Exception:
-        _db = MonthlyBill.get_motor_collection().database
-    if await _db["counters"].find_one({"_id": "monthly_bill_seq_v2"}) is None:
-        if await _db["counters"].find_one({"_id": "monthly_bill_no"}) is not None:
-            await _db["monthly_bills"].delete_many({"bill_no": {"$gte": 1000}})
-            await _db["assignments"].update_many({"bill_no": {"$gte": 1000}}, {"$set": {"bill_no": None}})
-            await _db["counters"].update_one({"_id": "monthly_bill_seq_v2"}, {"$setOnInsert": {"seq": 0}}, upsert=True)
-
-    bills = await _compute_bills(actor, m_start, m_end, location_id, customer_id, month)
+    m_start, m_end, label, period_key = _resolve_period(month, start_date, end_date)
+    bills = await _compute_bills(actor, m_start, m_end, location_id, customer_id, period_key)
     totals = {
         "bills": len(bills),
         "total_days": round(sum(b["total_days"] for b in bills), 2),
@@ -332,7 +330,7 @@ async def monthly_bills(
     }
     return success_response(
         data={
-            "month": month,
+            "month": period_key,
             "period": {"start": m_start.isoformat(), "end": m_end.isoformat(), "label": label},
             "totals": totals,
             "bills": bills,
@@ -364,12 +362,17 @@ async def issue_monthly_bill(
     payload: IssueMonthlyBillRequest,
     actor: ActorContext = Depends(require_permission("assignments", "view")),
 ) -> dict:
-    """Allocate (or reuse) the bill number for one customer's bill."""
-    period_key = payload.month or (
-        f"{payload.start_date.isoformat()}_{payload.end_date.isoformat()}"
-        if payload.start_date and payload.end_date
-        else "current"
+    """Allocate (or reuse) one consolidated bill number for a customer and period."""
+    m_start, m_end, _, period_key = _resolve_period(
+        payload.month, payload.start_date, payload.end_date
     )
+
+    # Recompute the customer's consolidated bill so scope & live duty totals are always honest.
+    bills = await _compute_bills(actor, m_start, m_end, None, payload.customer_id, period_key)
+    group = next((b for b in bills if b["customer_id"] == payload.customer_id), None)
+    if group is None:
+        raise BadRequestException("No billable duty for this customer in this period")
+
     key = f"{payload.customer_id}:{period_key}"
     existing = await MonthlyBill.find_one({"key": key})
     if existing is None and payload.employee_id:
@@ -377,22 +380,18 @@ async def issue_monthly_bill(
             {"key": f"{payload.employee_id}:{payload.customer_id}:{period_key}"}
         )
     if existing is not None:
-        return success_response(data={"bill_no": existing.bill_no, "bill_no_formatted": format_bill_no(existing.bill_no)})
-
-    if payload.start_date and payload.end_date:
-        m_start = payload.start_date
-        m_end = payload.end_date
-    elif payload.month:
-        m_start, m_end = _month_bounds(payload.month)
-    else:
-        today = today_ist()
-        m_start, m_end = _month_bounds(f"{today.year:04d}-{today.month:02d}")
-
-    # Recompute the group so the snapshot + scope check are honest.
-    bills = await _compute_bills(actor, m_start, m_end, None, payload.customer_id, payload.month)
-    group = next((b for b in bills if b["customer_id"] == payload.customer_id), None)
-    if group is None:
-        raise BadRequestException("No billable duty for this customer in this period")
+        # Keep stored snapshot updated if new shifts/replacements were added for the same period.
+        if (
+            existing.total_days != group.get("total_days")
+            or existing.total_amount != group.get("total_amount")
+        ):
+            existing.total_days = group.get("total_days")
+            existing.total_amount = group.get("total_amount")
+            existing.touch()
+            await existing.save()
+        return success_response(
+            data={"bill_no": existing.bill_no, "bill_no_formatted": format_bill_no(existing.bill_no)}
+        )
 
     bill_no = await _next_monthly_bill_no()
     mb = MonthlyBill(
@@ -400,7 +399,7 @@ async def issue_monthly_bill(
         employee_id=payload.employee_id or group.get("employee_id") or "multiple",
         customer_id=payload.customer_id,
         location_id=group.get("location_id"),
-        month=payload.month or period_key,
+        month=period_key,
         bill_no=bill_no,
         total_days=group.get("total_days"),
         total_amount=group.get("total_amount"),

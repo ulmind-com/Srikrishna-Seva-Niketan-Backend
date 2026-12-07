@@ -24,6 +24,15 @@ from app.models.notification import Notification
 from app.models.push_subscription import PushSubscription
 from app.models.user import User
 from app.services.dashboard_service import invalidate_dashboard_cache
+from app.utils.bill_number import sync_all_counters
+
+
+async def _sync_counters() -> None:
+    try:
+        db = MonthlyBill.get_motor_collection().database
+        await sync_all_counters(db)
+    except Exception:
+        pass
 
 
 def _non_empty(values: Iterable[Optional[str]]) -> List[str]:
@@ -173,6 +182,7 @@ async def cascade_delete_location(location_id: str) -> None:
     invalidate_staff_cache()
     invalidate_user_cache()
     invalidate_dashboard_cache()
+    await _sync_counters()
 
 
 async def cascade_delete_employee(employee_id: str) -> None:
@@ -217,6 +227,7 @@ async def cascade_delete_employee(employee_id: str) -> None:
 
     invalidate_staff_cache(employee_id)
     invalidate_dashboard_cache()
+    await _sync_counters()
 
 
 async def cascade_delete_customer(customer_id: str) -> None:
@@ -240,12 +251,24 @@ async def cascade_delete_customer(customer_id: str) -> None:
 
     await _refresh_employee_availability(affected_emps)
     invalidate_dashboard_cache()
+    await _sync_counters()
 
 
-async def cascade_delete_assignment(assignment_id: str, employee_id: Optional[str] = None) -> None:
-    """Delete attendance, payments, notifications, and logs tied to an assignment."""
+async def cascade_delete_assignment(
+    assignment_id: str,
+    employee_id: Optional[str] = None,
+    customer_id: Optional[str] = None,
+) -> None:
+    """Delete attendance, payments, orphan bills, notifications, and logs tied to an assignment."""
     await _delete_assignment_dependents([assignment_id])
     await ActivityLog.get_motor_collection().delete_many({"entity_id": assignment_id})
+    if customer_id:
+        remaining = await Assignment.find_one(
+            {"customer_id": customer_id, "status": {"$ne": AssignmentStatus.CANCELLED.value}}
+        )
+        if remaining is None:
+            await MonthlyBill.get_motor_collection().delete_many({"customer_id": customer_id})
     if employee_id:
         await _refresh_employee_availability([employee_id])
+    await _sync_counters()
     invalidate_dashboard_cache()

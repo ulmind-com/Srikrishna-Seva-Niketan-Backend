@@ -1,0 +1,242 @@
+"""Tests for General Bill: ongoing duties, multi-staff/replacement consolidation, and DB-driven sequential bill numbering & reset."""
+
+import datetime as dt
+import pytest
+from httpx import AsyncClient
+
+from app.models.assignment import Assignment
+from app.models.billing import MonthlyBill
+from app.models.customer import Customer
+from app.models.employee import Employee
+from app.models.enums import (
+    AssignmentPlace,
+    AssignmentStatus,
+    ShiftType,
+    StaffVerificationStatus,
+)
+from app.models.location import Location
+
+
+@pytest.mark.asyncio
+async def test_general_bill_ongoing_and_consolidated_and_dynamic_bill_no(
+    client: AsyncClient, auth_headers: dict
+):
+    # Ensure clean billing & counter state before testing sequential numbering
+    await MonthlyBill.find({}).delete()
+    db = MonthlyBill.get_motor_collection().database
+    await db["counters"].delete_many({})
+
+    loc = Location(
+        name="Tarakeswar Branch",
+        code="TK-BILL",
+        city="Tarakeswar",
+        pincode="712410",
+        phone="9000011111",
+        is_active=True,
+    )
+    await loc.insert()
+    loc_id = str(loc.id)
+
+    cust = Customer(
+        name="Tamal Roy",
+        code="CUST-BILL-1",
+        phone="9800011111",
+        address="Uttarpara",
+        location_id=loc_id,
+    )
+    await cust.insert()
+
+    emps = []
+    for idx, nm in enumerate(("Staff One", "Staff Two", "Staff Three"), start=1):
+        e = Employee(
+            name=nm,
+            code=f"EMP-BL-{idx}",
+            phone=f"970001111{idx}",
+            category="nurse",
+            daily_rate=400,
+            verification_status=StaffVerificationStatus.VERIFIED,
+            is_active=True,
+            location_id=loc_id,
+        )
+        await e.insert()
+        emps.append(e)
+
+    # 3 assignments for the SAME customer in Dec 2026 (including an ONGOING assignment with end_date=None):
+    # - Staff One: 01 Dec -> 10 Dec (replaced)
+    # - Staff Two: 10 Dec -> 20 Dec (replaced)
+    # - Staff Three: 20 Dec -> Ongoing (end_date=None, active)
+    a1 = Assignment(
+        customer_id=str(cust.id),
+        customer_name=cust.name,
+        employee_id=str(emps[0].id),
+        employee_name=emps[0].name,
+        location_id=loc_id,
+        place_type=AssignmentPlace.HOME,
+        shift=ShiftType.DAY,
+        start_time="08:00",
+        end_time="20:00",
+        start_date=dt.date(2026, 12, 1),
+        end_date=dt.date(2026, 12, 10),
+        status=AssignmentStatus.REPLACED,
+        replaced_by_employee_id=str(emps[1].id),
+        replaced_by_employee_name=emps[1].name,
+        customer_daily_rate=500,
+        employee_daily_rate=400,
+    )
+    a2 = Assignment(
+        customer_id=str(cust.id),
+        customer_name=cust.name,
+        employee_id=str(emps[1].id),
+        employee_name=emps[1].name,
+        location_id=loc_id,
+        place_type=AssignmentPlace.HOME,
+        shift=ShiftType.DAY,
+        start_time="08:00",
+        end_time="20:00",
+        start_date=dt.date(2026, 12, 10),
+        end_date=dt.date(2026, 12, 20),
+        status=AssignmentStatus.REPLACED,
+        is_replacement=True,
+        replacement_for_employee_id=str(emps[0].id),
+        replacement_for_employee_name=emps[0].name,
+        replaced_by_employee_id=str(emps[2].id),
+        replaced_by_employee_name=emps[2].name,
+        customer_daily_rate=500,
+        employee_daily_rate=400,
+    )
+    a3 = Assignment(
+        customer_id=str(cust.id),
+        customer_name=cust.name,
+        employee_id=str(emps[2].id),
+        employee_name=emps[2].name,
+        location_id=loc_id,
+        place_type=AssignmentPlace.HOME,
+        shift=ShiftType.DAY,
+        start_time="08:00",
+        end_time="20:00",
+        start_date=dt.date(2026, 12, 20),
+        end_date=None,  # ONGOING!
+        status=AssignmentStatus.ACTIVE,
+        is_replacement=True,
+        replacement_for_employee_id=str(emps[1].id),
+        replacement_for_employee_name=emps[1].name,
+        customer_daily_rate=600,
+        employee_daily_rate=400,
+    )
+    await a1.insert()
+    await a2.insert()
+    await a3.insert()
+
+    # 1. Query General Bill for Dec 2026 (01/12/2026 to 31/12/2026):
+    # Must return ONE consolidated bill with ALL 3 staff including ongoing Staff Three!
+    res = await client.get(
+        "/api/v1/billing/monthly?month=2026-12&start_date=2026-12-01&end_date=2026-12-31",
+        headers=auth_headers,
+    )
+    assert res.status_code == 200, res.text
+    bills = res.json()["data"]["bills"]
+    cust_bills = [b for b in bills if b["customer_id"] == str(cust.id)]
+    assert len(cust_bills) == 1
+    b = cust_bills[0]
+    assert len(b["line_items"]) == 3
+    assert b["line_items"][2]["employee_name"] == "Staff Three"
+    assert b["line_items"][2]["is_ongoing"] is True
+    assert b["line_items"][2]["from"] == "2026-12-20"
+    assert b["line_items"][2]["to"] == "2026-12-31"
+    assert b["branch_city"] == "Tarakeswar"
+    assert b["branch_phone"] == "9000011111"
+
+    # 2. Issue bill number -> MUST start at 001 (1) dynamically from backend
+    issue1 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={
+            "month": "2026-12",
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-31",
+            "customer_id": str(cust.id),
+        },
+        headers=auth_headers,
+    )
+    assert issue1.status_code == 200, issue1.text
+    assert issue1.json()["data"]["bill_no"] == 1
+    assert issue1.json()["data"]["bill_no_formatted"] == "001"
+
+    # 3. Same ongoing duty queried for NEXT month (Jan 2027: 01/01/2027 to 31/01/2027):
+    # Staff Three is still ongoing -> must appear for 31 days in Jan 2027, and get next bill #002!
+    jan_res = await client.get(
+        "/api/v1/billing/monthly?month=2027-01&start_date=2027-01-01&end_date=2027-01-31",
+        headers=auth_headers,
+    )
+    assert jan_res.status_code == 200, jan_res.text
+    jan_bills = [b for b in jan_res.json()["data"]["bills"] if b["customer_id"] == str(cust.id)]
+    assert len(jan_bills) == 1
+    assert jan_bills[0]["total_days"] == 31.0
+    assert jan_bills[0]["bill_no"] is None
+
+    issue2 = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={
+            "month": "2027-01",
+            "start_date": "2027-01-01",
+            "end_date": "2027-01-31",
+            "customer_id": str(cust.id),
+        },
+        headers=auth_headers,
+    )
+    assert issue2.status_code == 200, issue2.text
+    assert issue2.json()["data"]["bill_no"] == 2
+    assert issue2.json()["data"]["bill_no_formatted"] == "002"
+
+    # 4. Delete the branch (cascade delete) -> must wipe all bills and reset counter so a new branch starts at 001 again!
+    del_res = await client.delete(f"/api/v1/locations/{loc_id}", headers=auth_headers)
+    assert del_res.status_code == 200, del_res.text
+    assert await MonthlyBill.find({"customer_id": str(cust.id)}).count() == 0
+
+    # Recreate fresh branch + customer + ongoing assignment and issue bill -> MUST be 001 again!
+    loc2 = Location(name="Fresh Branch", code="FB01", city="Arambagh", is_active=True)
+    await loc2.insert()
+    cust2 = Customer(name="Fresh Client", code="CUST-FB-1", phone="9800099999", location_id=str(loc2.id))
+    await cust2.insert()
+    emp2 = Employee(
+        name="Fresh Nurse",
+        code="EMP-FB-1",
+        phone="9700099999",
+        category="nurse",
+        daily_rate=400,
+        verification_status=StaffVerificationStatus.VERIFIED,
+        is_active=True,
+        location_id=str(loc2.id),
+    )
+    await emp2.insert()
+    a_fresh = Assignment(
+        customer_id=str(cust2.id),
+        customer_name=cust2.name,
+        employee_id=str(emp2.id),
+        employee_name=emp2.name,
+        location_id=str(loc2.id),
+        place_type=AssignmentPlace.HOME,
+        shift=ShiftType.FULL_24H,
+        start_time="08:00",
+        start_date=dt.date(2026, 12, 1),
+        end_date=None,
+        status=AssignmentStatus.ACTIVE,
+        customer_daily_rate=700,
+        employee_daily_rate=400,
+    )
+    await a_fresh.insert()
+
+    issue_after_reset = await client.post(
+        "/api/v1/billing/monthly/issue",
+        json={
+            "month": "2026-12",
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-31",
+            "customer_id": str(cust2.id),
+        },
+        headers=auth_headers,
+    )
+    assert issue_after_reset.status_code == 200, issue_after_reset.text
+    assert issue_after_reset.json()["data"]["bill_no"] == 1
+    assert issue_after_reset.json()["data"]["bill_no_formatted"] == "001"
+
+    await client.delete(f"/api/v1/locations/{str(loc2.id)}", headers=auth_headers)

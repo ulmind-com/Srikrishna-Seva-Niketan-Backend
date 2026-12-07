@@ -27,7 +27,7 @@ from app.schemas.finance import (
 )
 from app.services import finance_service
 from app.services.crud import CrudService
-from app.utils.bill_number import format_bill_no, next_receipt_no, next_staff_voucher_no
+from app.utils.bill_number import format_bill_no, next_receipt_no, next_staff_voucher_no, sync_all_counters
 from app.utils.ist_time import today_ist
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
@@ -169,6 +169,7 @@ async def delete_staff_payment(
     existing = await _staff_payments.get_or_404(payout_id)
     ensure_can_access(actor, existing.location_id)
     await _staff_payments.delete(payout_id, actor)
+    await sync_all_counters(_db())
     from app.services.dashboard_service import invalidate_dashboard_cache
     invalidate_dashboard_cache()
     return success_response(message="Staff payment deleted")
@@ -299,6 +300,7 @@ async def delete_payment(
     ensure_can_access(actor, existing.location_id)
     asg_id = existing.assignment_id
     await _payments.delete(payment_id, actor)
+    await sync_all_counters(_db())
     if asg_id:
         await finance_service.sync_assignment_payment_status(asg_id)
     from app.services.dashboard_service import invalidate_dashboard_cache
